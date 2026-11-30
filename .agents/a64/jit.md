@@ -23,7 +23,7 @@ What is translated:
 | `branch.zig` | side exits, terminators, b_f/bl_f, br/blr, goto; the region hooks `selfLoop`, `targets`, `memberTail`, `indirect` |
 | `generic.zig` | frequent `generic` ops inline: FP/general moves, MOVI, DUP, UMOV, INS, vector logic, MRS of FPCR/FPSR/NZCV/DCZID, FCMP, scalar FP arithmetic and conversions with fast paths, loads into XZR |
 | `atomic.zig` | exclusives, LDAR/STLR, LSE LD<op>/SWP/CAS, CLREX, barriers, DC ZVA |
-| `vec.zig` | with SIMD: integer AdvSIMD, AdvSIMD FP fast paths, permutes, LD1/ST1 and V-register pairs, AES, PMULL, SHA1, SHA256, SHA512 |
+| `vec.zig` | with SIMD: integer AdvSIMD (SDOT/UDOT included), AdvSIMD FP fast paths, permutes, LD1/ST1 and V-register pairs, AES, PMULL, SHA1, SHA256, SHA512 |
 | `emit.zig` | the core's hooks, family dispatch, `generic` calls |
 | `common.zig` | locals, slot access, `Use` helpers |
 | `kindtest.zig`, `tests.zig` | test helpers and the core's tests |
@@ -376,7 +376,10 @@ exactly that meaning.
   different ([SU]MULL, [SU]MLAL, [SU]MLSL by extmul; [SU]ADDL/SUBL/ADDW/
   SUBW), by element (MUL, MLA, MLS, [SU]MULL, [SU]MLAL, [SU]MLSL, FMUL,
   FMLA, FMLS), BSL/BIT/BIF, ORR/BIC (immediate), SMOV, INS (general) of
-  B/H/S lanes.
+  B/H/S lanes. SDOT/UDOT (vector and by element, DOTPROD on): the bytes
+  of each operand regrouped by two shuffles into even and odd pairs,
+  widened to 16 bits and summed by two `i32x4.dot_i16x8_s`, then added to
+  Vd.
 - **AdvSIMD FP fast paths.** Vector FADD, FADDP, FSUB, FMUL, FDIV, FMAX, FMIN,
   FMAXNM, FMINNM, FSQRT, FCMEQ, FCMGE, FCMGT, compares with zero (2S, 4S,
   2D), FABS, FNEG (all bits, no fast-path guard), FMLA/FMLS (vector and

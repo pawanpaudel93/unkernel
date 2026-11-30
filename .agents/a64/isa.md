@@ -229,10 +229,14 @@ comment of each lists its instructions), which decodes the rest strictly
   V0..V31). Each 32-bit lane adds the four products of its bytes (signed x
   signed or unsigned x unsigned) and wraps; Q = 0 (.2S, .8B) zeroes the
   upper half. Every other size, the scalar by-element form and the I8MM
-  neighbours (USDOT, SUDOT) are ILLEGAL. Both are `generic` ops
-  (interpreter calls in compiled code). KleidiAI's int4/int8 matmul
-  kernels (OpenVINO's compressed weights on Arm) and llama.cpp's dotprod
-  CPU variants need it.
+  neighbours (USDOT, SUDOT) are ILLEGAL. The JIT runs both inline with
+  wasm SIMD (a64/jit.md). KleidiAI's int4/int8 matmul kernels (OpenVINO's
+  compressed weights on Arm) and llama.cpp's dotprod CPU variants need it.
+  The gain is that those int4/int8 models load at all: llama.cpp then picks
+  its armv8.2 variant, which ties its armv8.0 one with SDOT inline and ran
+  at half its speed with SDOT as a call (Qwen3-0.6B Q4_0, 2026-11-30;
+  without wasm SIMD and with `--no-jit` not measured). `kw.isa=-dotprod`
+  keeps the armv8.0 behaviour.
 - Easy to get wrong: FRECPS/FRSQRTS are fused (FRSQRTS computes 1.5 + a *
   (b/2), halving an operand whose exponent allows it, since 3 + a*b may
   overflow where the result does not); the across-lanes reduction is
