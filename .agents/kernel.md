@@ -110,7 +110,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 4. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 5. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -394,19 +394,22 @@ MTE, PAC, BTI, GCS or POE.
 - Features (cpu.c): AT_HWCAP is FP | ASIMD | CPUID (kwemu answers the ID
   registers; `KW_HWCAP_CPUID`) | the KW_ISA_* features `kw_set_isa()`
   enabled: AES, PMULL, SHA1, SHA2, CRC32 (HWCAP bits 3 to 7), LSE
-  (HWCAP_ATOMICS, bit 8, listed as `atomics`), SHA3 (bit 17), SHA512 (bit
-  21). The `/proc/cpuinfo` `Features` line lists the same names in HWCAP
-  order, with arm64's other fields for kwemu's MIDR_EL1 (implementer 0x00,
-  architecture 8, variant 0x0, part 0x000, revision 0) and BogoMIPS from
-  `loops_per_jiffy` (2000.00). User space picks code paths from these
-  (OpenSSL reads AT_HWCAP), so nothing beyond what kwemu runs is listed: no
-  SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or BTI.
+  (HWCAP_ATOMICS, bit 8, listed as `atomics`), SHA3 (bit 17), DOTPROD
+  (HWCAP_ASIMDDP, bit 20, listed as `asimddp`; `dotprod` also names it in
+  `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  the same names in HWCAP order, with arm64's other fields for kwemu's
+  MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
+  revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space
+  picks code paths from these (OpenSSL reads AT_HWCAP), so nothing beyond
+  what kwemu runs is listed: no SVE, SM3/SM4, FP16 arithmetic, RNG, PAC or
+  BTI.
 - `kw.isa=` masks features for A/B measurements and bisecting: a comma
   list applied left to right; `armv8` turns every optional feature off,
-  `-aes` one off, `+aes` (or `aes`) one back on; the names are the Features
-  line's (`lse` also names `atomics`). kwemu keeps SHA512 only with SHA2,
-  so `-sha2` turns both off. A masked feature raises SIGILL like an
-  unimplemented instruction. Every feature kwemu implements starts on.
+  `-aes` one off, `+aes` (or `aes`) one back on; the names are the
+  Features line's (`lse` also names `atomics`, `dotprod` names `asimddp`).
+  kwemu keeps SHA512 only with SHA2, so `-sha2` turns both off. A masked
+  feature raises SIGILL like an unimplemented instruction. Every feature
+  kwemu implements starts on.
 - Address space: user page tables keep the Sv48 format, and TASK_SIZE is
   1 << 48 (256 TiB), arm64's 48-bit VA: all four levels' index bits, with
   no sign-extended upper half (kwemu faults any address at or above

@@ -64,6 +64,7 @@ kernel never decodes an MRS.
 | CRC32 | CRC32 | CRC32 = 1 | CRC32B/H/W/X, CRC32C* |
 | LSE | ATOMICS | Atomic = 2 | LD<op>, SWP, CAS, CASP |
 | SHA3 | SHA3 | SHA3 = 1 | EOR3, BCAX, RAX1, XAR |
+| DOTPROD | ASIMDDP | DP = 1 | SDOT, UDOT (vector, by element) |
 
 The architecture has no SHA-512 without SHA-256, so `kw_set_isa` keeps
 SHA512 only with SHA2: `kw.isa=-sha2` turns both off, `kw.isa=-sha512`
@@ -205,8 +206,9 @@ decode matches llvm-mc (`-mattr=+sha3`) over all of bits 23..10 of the
 ## AdvSIMD arithmetic
 
 Every ARMv8.0 instruction of the arithmetic classes, integer and FP,
-vector and scalar; v8.1+ (SQRDMLAH, DOT, FP16, FHM, FCMA, FRINTTS, BF16)
-is ILLEGAL, and FP16 FMOV in simd_move too. Each class decodes its integer
+vector and scalar, and SDOT/UDOT behind DOTPROD; the rest of v8.1+
+(SQRDMLAH, I8MM's USDOT/SUDOT, FP16, FHM, FCMA, FRINTTS, BF16) is
+ILLEGAL, and FP16 FMOV in simd_move too. Each class decodes its integer
 part and hands its FP part to one function in `simd_fp.zig` (the doc
 comment of each lists its instructions), which decodes the rest strictly
 (single and double; FCVTN/FCVTL also convert halves, with AHP).
@@ -221,6 +223,16 @@ comment of each lists its instructions), which decodes the rest strictly
   with Vn negated, FABD `abs(sub)`, FACGE/FACGT compare absolute values)
   and `simd_fp.Un` (FRINT*, FCVT*, SCVTF/UCVTF with `fbits`, estimates,
   compares with zero).
+- **Dot product** (ARMv8.2 FEAT_DotProd, `simd_int.dot`): SDOT and UDOT
+  vector (three same extra, `0 Q U 01110 10 0 Rm 1 0010 1 Rn Rd`) and by
+  element (`0 Q U 01111 10 L M Rm 1110 H 0 Rn Rd`: index H:L, Vm = M:Rm in
+  V0..V31). Each 32-bit lane adds the four products of its bytes (signed x
+  signed or unsigned x unsigned) and wraps; Q = 0 (.2S, .8B) zeroes the
+  upper half. Every other size, the scalar by-element form and the I8MM
+  neighbours (USDOT, SUDOT) are ILLEGAL. Both are `generic` ops
+  (interpreter calls in compiled code). KleidiAI's int4/int8 matmul
+  kernels (OpenVINO's compressed weights on Arm) and llama.cpp's dotprod
+  CPU variants need it.
 - Easy to get wrong: FRECPS/FRSQRTS are fused (FRSQRTS computes 1.5 + a *
   (b/2), halving an operand whose exponent allows it, since 3 + a*b may
   overflow where the result does not); the across-lanes reduction is
@@ -233,14 +245,19 @@ Tests: unit tests in `simd_int.zig`, `simd_arith.zig` (every same-size and
 two-reg misc op over all 8-bit operand pairs against an i128 reference,
 shifts over all counts, doubling multiplies on 16-bit boundaries) and
 `simd_fp.zig` (estimate tables, step known answers, reserved encodings);
-`simdtest.c`, `simdfptest.c`, `simdmovetest.c`; the simd fuzz (a64.md,
-Tests). 2026-11-17: 1.22M integer and 1.02M FP words drawn, legality
-identical to `qemu-aarch64 -cpu cortex-a53` for all of them, about 0.6M
-legal words run on both with no difference (FP also 21817 words under
-the wasm64 harness). The decode of simd_move and
+`simdtest.c`, `simdfptest.c`, `simdmovetest.c`, `dottest.c`; the simd
+fuzz (a64.md, Tests; it counts SDOT/UDOT, which its `-cpu cortex-a53`
+reference lacks, as expected legality differences and compares their
+results under qemu's default cpu). 2026-11-17: 1.22M integer and 1.02M
+FP words drawn, legality identical to `qemu-aarch64 -cpu cortex-a53` for
+all of them, about 0.6M legal words run on both with no difference (FP
+also 21817 words under the wasm64 harness). The decode of simd_move and
 simd_ldst matches llvm-mc (`-mattr=+neon`) over every encoding with bits
 31..10 free (2026-11-17). fptest's fuzz mode: 17M cases over 17 seeds
-against qemu, all identical.
+against qemu, all identical. The SDOT/UDOT decode matches llvm-mc
+(`-mattr=+v8a,+neon,+dotprod`) over 10752 words of three same extra and
+by element, vector and scalar: every Q, U, size, opcode, L, M and H, with
+Rd, Rn and Rm at 0, 31 and between (2026-11-30).
 
 ## Coverage tool
 

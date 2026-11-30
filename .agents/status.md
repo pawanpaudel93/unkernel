@@ -167,11 +167,11 @@ Open:
    materialisation. Not worth revisiting: the compile threshold and heat
    policy, the block-table size, the interpreter's dispatch.
 2. **A64 features**: ARMv8.0-A with AES, PMULL, SHA1, SHA2, CRC32, LSE,
-   SHA512 and SHA3 is in (a64/isa.md, What is implemented). Not implemented: SVE/SME, SM3
-   and SM4, FP16 arithmetic, RNDR, later-architecture encodings (the
-   coverage tool lists what corpora use). The interpreter's AES is
-   bitsliced; compiled AES reads data-indexed tables, so it is not
-   constant-time on the host.
+   SHA512, SHA3 and DOTPROD is in (a64/isa.md, What is implemented). Not
+   implemented: SVE/SME, SM3 and SM4, FP16 arithmetic, RNDR,
+   later-architecture encodings (the coverage tool lists what corpora
+   use). The interpreter's AES is bitsliced; compiled AES reads
+   data-indexed tables, so it is not constant-time on the host.
 3. A cheaper data-TLB fast path, which also helps without the JIT.
 4. **Worker mode** (`createKernel({ worker: true })`, CLI `--worker`, page
    default where the page is cross-origin isolated, `?worker=0` off;
