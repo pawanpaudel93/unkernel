@@ -82,8 +82,8 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   on WebCodecs, and [serial ports](#serial-ports), [Bluetooth](#bluetooth)
   and [USB devices](#usb-devices) from Web Serial, Web Bluetooth and WebUSB.
 - **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the AES,
-  PMULL, SHA1, SHA2, SHA512, SHA3, CRC32 and LSE atomics extensions, so
-  distribution binaries and
+  PMULL, SHA1, SHA2, SHA512, SHA3, CRC32, LSE atomics and dot product
+  (SDOT/UDOT) extensions, so distribution binaries and
   OpenSSL's hardware AES, GHASH and SHA paths run unchanged. aarch64 is a
   first-class port of
   every distribution, so their full, current package archives are

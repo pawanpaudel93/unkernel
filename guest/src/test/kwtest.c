@@ -174,7 +174,8 @@ static int failures;
  * instruction only this feature defines, on x0, x1, d0/v0, v1 and the
  * stack; it must raise SIGILL exactly when the feature is not listed. Any
  * other HWCAP bit (SVE, PAC, ...) must never be set, and AT_HWCAP2 and
- * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics".
+ * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics" and "dotprod"
+ * for "asimddp".
  */
 static const struct a64_feat {
 	const char *name;
@@ -192,6 +193,7 @@ static const struct a64_feat {
 	{ "atomics", 1UL << 8, 1, 0xf8ff03e0 },	/* ldaddal xzr, x0, [sp] */
 	{ "cpuid", 1UL << 11, 0, 0xd5380600 },	/* mrs x0, id_aa64isar0_el1 */
 	{ "sha3",  1UL << 17, 1, 0xce618c00 },	/* rax1 v0.2d, v0.2d, v1.2d */
+	{ "asimddp", 1UL << 20, 1, 0x4e819420 },	/* sdot v0.4s, v1.16b, v1.16b */
 	{ "sha512", 1UL << 21, 1, 0xcec08020 },	/* sha512su0 v0.2d, v1.2d */
 };
 #define NFEAT (int)(sizeof(a64_feats) / sizeof(a64_feats[0]))
@@ -201,6 +203,8 @@ static int feat_find(const char *name, size_t len)
 {
 	if (len == 3 && !strncmp(name, "lse", 3))
 		name = "atomics", len = 7;
+	if (len == 7 && !strncmp(name, "dotprod", 7))
+		name = "asimddp", len = 7;
 	for (int i = 0; i < NFEAT; i++)
 		if (strlen(a64_feats[i].name) == len && !strncmp(a64_feats[i].name, name, len))
 			return i;
@@ -405,8 +409,8 @@ static void isa_checks(void)
 	      "cpuinfo Features: %s (kw.isa=%s); AT_HWCAP %#lx (want %#lx)", feats, mask, hwcap, hw_want);
 	/*
 	 * ID_AA64ISAR0_EL1 (kwemu's answer) says what AT_HWCAP says: AES (2 with
-	 * PMULL), SHA1, SHA2 (2 with SHA512), CRC32, Atomic (2), SHA3; SHA512
-	 * only together with SHA2 (kw.isa=-sha2 drops both).
+	 * PMULL), SHA1, SHA2 (2 with SHA512), CRC32, Atomic (2), SHA3, DP
+	 * (asimddp); SHA512 only together with SHA2 (kw.isa=-sha2 drops both).
 	 */
 	if (hwcap & (1UL << 11)) {
 		unsigned long isar0 = MRS(id_aa64isar0_el1), want_isar0 = 0;
@@ -423,6 +427,8 @@ static void isa_checks(void)
 			want_isar0 |= 2UL << 20;
 		if (hwcap & (1UL << 17))
 			want_isar0 |= 1UL << 32;
+		if (hwcap & (1UL << 20))
+			want_isar0 |= 1UL << 44;
 		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
 		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
 	}
@@ -1230,6 +1236,52 @@ static int kat_lse(void)
 	return ok;
 }
 
+/* Dot product (FEAT_DotProd): d = insn(d, n, m) on whole q registers. */
+#define DP3(fn, insn) static void fn(uint8_t *d, const uint8_t *n, const uint8_t *m) { \
+	__asm__ volatile(".arch_extension dotprod\n\tldr q0, [%0]\n\tldr q1, [%1]\n\tldr q2, [%2]\n\t" insn "\n\tstr q0, [%0]" \
+			 : : "r"(d), "r"(n), "r"(m) : "v0", "v1", "v2", "memory"); }
+DP3(dp_sdot_4s, "sdot v0.4s, v1.16b, v2.16b")
+DP3(dp_udot_2s, "udot v0.2s, v1.8b, v2.8b")
+DP3(dp_sdot_e3, "sdot v0.4s, v1.16b, v2.4b[3]")
+DP3(dp_udot_e1, "udot v0.2s, v1.8b, v2.4b[1]")
+
+static int kat_dotprod(void)
+{
+	static const struct {
+		void (*fn)(uint8_t *, const uint8_t *, const uint8_t *);
+		int u, q, idx;	/* idx -1: vector */
+	} f[] = {
+		{ dp_sdot_4s, 0, 1, -1 }, { dp_udot_2s, 1, 0, -1 }, { dp_sdot_e3, 0, 1, 3 }, { dp_udot_e1, 1, 0, 1 },
+	};
+	uint32_t seed = 12345;
+	int ok = 1;
+
+	for (int t = 0; t < 64; t++)
+		for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+			uint8_t d[16], n[16], m[16], want[16];
+
+			for (int j = 0; j < 16; j++) {
+				seed = seed * 1103515245 + 12345;
+				n[j] = t < 2 ? (t ? 0xff : 0x80) : seed >> 24;
+				m[j] = t < 2 ? (t ? 0xff : 0x80) : seed >> 16;
+				d[j] = t < 4 ? 0xff : seed >> 8;
+			}
+			for (int e = 0; e < 4; e++) {
+				int64_t sum = cx_get32(d + 4 * e);
+
+				for (int k = 0; k < 4; k++) {
+					int a = n[4 * e + k], b = m[4 * (f[i].idx < 0 ? e : f[i].idx) + k];
+
+					sum += f[i].u ? (int64_t)a * b : (int64_t)(int8_t)a * (int8_t)b;
+				}
+				cx_put32(want + 4 * e, f[i].q || e < 2 ? (uint32_t)sum : 0);
+			}
+			f[i].fn(d, n, m);
+			ok &= !memcmp(d, want, 16);
+		}
+	return ok;
+}
+
 /* fn() (1 = right, 0 = wrong), or minus the signal it raised. */
 static int guarded(int (*fn)(void))
 {
@@ -1262,6 +1314,7 @@ static void crypto_checks(void)
 		{ "crc32", "CRC-32 and CRC-32C of \"123456789\" by B, H, W, X", 1UL << 7, kat_crc32 },
 		{ "atomics", "LSE: LD<op> of each kind, STADD, SWP, CAS and CASP known answers", 1UL << 8, kat_lse },
 		{ "sha3", "SHA3-256 of \"\" and \"abc\", SHAKE128 of \"\" (Keccak-f[1600] on EOR3, RAX1, XAR, BCAX)", 1UL << 17, kat_sha3 },
+		{ "asimddp", "SDOT, UDOT (vector, by element) against a C model, extremes and wrapping", 1UL << 20, kat_dotprod },
 		{ "sha512", "SHA-512 of FIPS 180 \"abc\" and the 2-block message", 1UL << 21, kat_sha512 },
 	};
 	unsigned long hwcap = getauxval(AT_HWCAP);

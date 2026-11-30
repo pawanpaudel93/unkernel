@@ -39,7 +39,8 @@ What it covers beyond syscalls:
   that is not: AES-128 (FIPS-197 C.1, key expanded by AESE), PMULL/PMULL2
   .1Q and GHASH (GCM test case 2), SHA-1 and SHA-256 (FIPS 180), CRC-32 and
   CRC-32C by B, H, W and X, SHA-512 driven as OpenSSL's ARMv8.2 code does,
-  SHA3-256 and SHAKE128 by Keccak-f[1600] on EOR3, RAX1, XAR and BCAX, the
+  SHA3-256 and SHAKE128 by Keccak-f[1600] on EOR3, RAX1, XAR and BCAX,
+  SDOT and UDOT (vector and by element) against a C model, the
   ID_AA64ISAR0_EL1 fields against AT_HWCAP, and each LSE op (LD<op>,
   STADD, SWP, CAS, CASP) on B, H, W and X.
 - `fp:` each FPCR.RMode for FDIV, FSQRT, FRINTI and SCVTF; each FPSR flag

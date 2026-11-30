@@ -64,12 +64,13 @@ vDSO:
   ERET does on arm64, so an STXR after a syscall, a fault, an interrupt
   or a task switch fails and an LDXR/STXR loop retries.
 - features: AT_HWCAP is FP | ASIMD | CPUID | the KW_ISA_* features kwemu
-  implements (AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, SHA3, SHA512).
+  implements (AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, SHA3, ASIMDDP,
+  SHA512).
   kwemu answers the MRS of the ID registers itself, so the kernel
   emulates none. /proc/cpuinfo is in arm64's format for kwemu's MIDR_EL1,
   with the Features line in HWCAP bit order. kw.isa= takes armv8, -feat
-  and +feat, with the Features names (and "lse" for atomics), for A/B
-  measurements and bisecting.
+  and +feat, with the Features names (and "lse" for atomics, "dotprod"
+  for asimddp), for A/B measurements and bisecting.
 - ptrace: arm64's regsets (NT_PRSTATUS, NT_PRFPREG, NT_ARM_TLS,
   NT_ARM_SYSTEM_CALL) on the task's struct kw_regs, with
   HAVE_ARCH_TRACEHOOK, so gdb and strace work; a tracer changes or skips
@@ -189,7 +190,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq.h              |   59 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  246 +++++
+ arch/wasm/include/asm/kw_emu.h           |  247 +++++
  arch/wasm/include/asm/kwcpu.h            |   23 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
@@ -238,7 +239,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/Makefile                |   31 +
  arch/wasm/kernel/Makefile.syscalls       |    6 +
  arch/wasm/kernel/asm-offsets.c           |   20 +
- arch/wasm/kernel/cpu.c                   |  196 ++++
+ arch/wasm/kernel/cpu.c                   |  198 ++++
  arch/wasm/kernel/entry.S                 |  174 ++++
  arch/wasm/kernel/head.S                  |   45 +
  arch/wasm/kernel/irq.c                   |  307 ++++++
@@ -273,7 +274,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10473 insertions(+)
+ 106 files changed, 10476 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1477,7 +1478,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,247 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1490,8 +1491,8 @@ new file mode 100644
 + * Guest ISA: AArch64, A64 instruction set, ARMv8.0-A user mode (EL0),
 + * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
 + * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
-+ * extensions, LSE atomics, SHA-512 and SHA-3 are optional features
-+ * (KW_ISA_*, below), enabled only when this build implements them.
++ * extensions, LSE atomics, SHA-512, SHA-3 and the dot product are optional
++ * features (KW_ISA_*, below), enabled only when this build implements them.
 + * .agents/a64.md lists which instructions are implemented; every other
 + * encoding raises KW_EV_ILLEGAL.
 + *
@@ -1560,7 +1561,7 @@ new file mode 100644
 +extern "C" {
 +#endif
 +
-+#define KW_ABI_VERSION 4
++#define KW_ABI_VERSION 5
 +
 +/*
 + * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -1672,7 +1673,7 @@ new file mode 100644
 +
 +/*
 + * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
-+ * (they map to the AT_HWCAP bits the kernel reports). Bits 8..63 are
++ * (they map to the AT_HWCAP bits the kernel reports). Bits 9..63 are
 + * reserved. An instruction of a feature that is not implemented, or not
 + * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
 + * kw_isa_supported() says which ones this build implements.
@@ -1687,6 +1688,7 @@ new file mode 100644
 +#define KW_ISA_SHA512	(1ULL << 6)	/* SHA512H, SHA512H2, SHA512SU0/1 (HWCAP_SHA512);
 +					   needs KW_ISA_SHA2: kw_set_isa drops it without */
 +#define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
++#define KW_ISA_DOTPROD	(1ULL << 8)	/* SDOT, UDOT, vector and by element (HWCAP_ASIMDDP) */
 +
 +/* The KW_ISA_* features this kwemu build implements. */
 +uint64_t kw_isa_supported(void);
@@ -5178,7 +5180,7 @@ diff --git a/arch/wasm/kernel/cpu.c b/arch/wasm/kernel/cpu.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/cpu.c
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,198 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/bits.h>
@@ -5231,6 +5233,7 @@ new file mode 100644
 +	{ "atomics",	HWCAP_ATOMICS,	KW_ISA_LSE,	"lse" },
 +	{ "cpuid",	HWCAP_CPUID,	0 },	/* only if KW_HWCAP_CPUID */
 +	{ "sha3",	HWCAP_SHA3,	KW_ISA_SHA3 },
++	{ "asimddp",	HWCAP_ASIMDDP,	KW_ISA_DOTPROD,	"dotprod" },
 +	{ "sha512",	HWCAP_SHA512,	KW_ISA_SHA512 },
 +};
 +
@@ -5251,7 +5254,8 @@ new file mode 100644
 + * turns every optional feature off (ARMv8.0-A with FP and AdvSIMD only),
 + * "-feat" turns one off, "+feat" (or "feat") turns one back on if kwemu
 + * implements it; the names are those of the Features line (aes, pmull,
-+ * sha1, sha2, crc32, atomics, sha3, sha512; "lse" is atomics too). For example
++ * sha1, sha2, crc32, atomics, sha3, asimddp, sha512; "lse" is atomics and
++ * "dotprod" asimddp too). For example
 + * kw.isa=armv8, kw.isa=-pmull, kw.isa=-lse or kw.isa=armv8,+crc32.
 + * kwemu runs SHA512 only together with SHA2 (kw_set_isa drops it
 + * otherwise), so -sha2 turns both off.
