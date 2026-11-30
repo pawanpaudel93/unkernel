@@ -88,6 +88,11 @@ pub const Kind = enum(u8) {
     pair,
     /// ADDP (scalar): Dd = Vn.d[0] + Vn.d[1]
     paird,
+    /// SDOT (x 0), UDOT (x 1), vector and by element (FEAT_DotProd): each
+    /// 32-bit lane of Vd plus the products of its four bytes, as two
+    /// i32x4.dot_i16x8_s of the even and the odd byte pairs (the bytes
+    /// regrouped by a shuffle and widened to 16 bits)
+    dot,
     /// three different: x 0 MULL, 1 MLAL, 2 MLSL (code: extmul, code2: add
     /// or sub), 3 ADDL/SUBL, 4 ADDW/SUBW (code: extend, code2: add or sub)
     long,
@@ -305,6 +310,7 @@ const i8x16_popcnt = 0x62;
 const i8x16_swizzle = 0x0e;
 const i8x16_lt_u = 0x26;
 const i32x4_splat = 0x11;
+const i32x4_dot_i16x8_s = 0xba;
 const i64x2_splat = 0x12;
 const i8x16_extract_u = 0x16;
 const i8x16_extract_s = 0x15;
@@ -386,7 +392,17 @@ fn arith(raw: u32) ?V {
     if (raw & 0x9f20_0c00 == 0x0e20_0000) return threeDiff(raw);
     if (raw & 0x9f80_0400 == 0x0f00_0400) return shiftImm(raw, false);
     if (raw & 0x9f00_0400 == 0x0f00_0000) return byElem(raw);
+    if (raw & 0x9f20_8400 == 0x0e00_8400) return dotVec(raw);
     return null;
+}
+
+/// simd_arith.threeSameExtra: SDOT, UDOT (vector; opcode 0010, size 10).
+fn dotVec(raw: u32) ?V {
+    if (bits(raw, 14, 11) != 0b0010 or bits(raw, 23, 22) != 2) return null;
+    var v = regs3(raw, .dot);
+    v.x = @intFromBool(bit(raw, 29));
+    v.feat = .dotprod;
+    return v;
 }
 
 /// simd_long.indexed (vector): MUL, MLA, MLS, [SU]MULL, [SU]MLAL, [SU]MLSL,
@@ -445,6 +461,12 @@ fn byElem(raw: u32) ?V {
             if (u) return null;
             v.k = .bin;
             v.code = op_mul[z];
+        },
+        0b1110 => { // SDOT, UDOT (by element: S lanes only)
+            if (z != 2) return null;
+            v.k = .dot;
+            v.x = @intFromBool(u);
+            v.feat = .dotprod;
         },
         0b0010, 0b0110, 0b1010 => { // [SU]MLAL, [SU]MLSL, [SU]MULL
             v.k = .long;
@@ -1682,7 +1704,7 @@ pub fn usage(v: V) Use {
         .bin, .shlreg, .cmtst, .cmhu64, .pair, .pmull, .fp_bin, .fp_addp, .fp_minmax, .fp_cmp => nm.with(vw(v.d)),
         .un, .cmz, .shift, .shll, .across, .paird, .aesmc, .aesimc, .sha1h, .fp_sqrt, .fp_cmp0, .fp_cvtf, .fp_cvtz => vr(v.n).with(vw(v.d)),
         .sra, .ins_shift, .narrow, .aese, .aesd, .sha256su0, .sha1su1, .sha512su0 => vr(v.n).with(vr(v.d)).with(vw(v.d)),
-        .bsl, .long, .mla, .fp_mla, .sha1c, .sha1p, .sha1m, .sha1su0, .sha256h, .sha256h2, .sha256su1, .sha512h, .sha512h2, .sha512su1 => nm.with(vr(v.d)).with(vw(v.d)),
+        .bsl, .long, .mla, .dot, .fp_mla, .sha1c, .sha1p, .sha1m, .sha1su0, .sha256h, .sha256h2, .sha256su1, .sha512h, .sha512h2, .sha512su1 => nm.with(vr(v.d)).with(vw(v.d)),
         .shuf => (switch (v.x) {
             0 => nm,
             1, 3 => vr(v.n),
@@ -1806,6 +1828,39 @@ fn shrLanes(e: *Emit, l: u32, k: u8, wide: bool) void {
     e.get(l);
     e.k32(k);
     e.vop(if (wide) op_shr_u[3] else op_shr_u[2]);
+}
+
+/// SDOT/UDOT: Vd + (even byte pairs . even pairs) + (odd pairs . odd
+/// pairs). Shuffle `half` gathers bytes {0,1,4,5,8,9,12,13} (0) or
+/// {2,3,6,7,10,11,14,15} (1) into the low 8 bytes, which widen to 16 bits
+/// (signed or unsigned); i32x4.dot_i16x8_s then adds the products of each
+/// pair: lane i gets bytes 4i, 4i+1 (half 0) or 4i+2, 4i+3 (half 1). The
+/// products fit in i32 (|-128 * -128| * 2, 255 * 255 * 2), the sums wrap
+/// like the reference. Vm's bytes go through the by-element broadcast
+/// (bidx) first.
+fn dot(e: *Emit, v: V) void {
+    const ext: u16 = if (v.x == 1) op_ext[0][2] else op_ext[0][0];
+    get(e, v.d);
+    for (0..2) |half| {
+        var a: [16]u8 = undefined;
+        for (0..16) |i| a[i] = @intCast(4 * ((i % 8) / 2) + 2 * half + i % 2);
+        var b = a;
+        if (v.bc) for (&b) |*x| {
+            x.* = v.bidx[x.*];
+        };
+        get(e, v.n);
+        get(e, v.n);
+        shuffle(e, a);
+        vop(e, ext);
+        get(e, v.m);
+        get(e, v.m);
+        shuffle(e, b);
+        vop(e, ext);
+        vop(e, i32x4_dot_i16x8_s);
+    }
+    vop(e, op_add[2]);
+    vop(e, op_add[2]);
+    cm.setVq(e, v.d, v.q);
 }
 
 const lq = cm.l_q;
@@ -2019,6 +2074,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
             vop(e, op_add[3]);
             cm.setV64(e, v.d);
         },
+        .dot => dot(e, v),
         .long => {
             switch (v.x) {
                 0, 1, 2 => {
@@ -5073,7 +5129,7 @@ fn genArith(r: std.Random, out: []u32, pc: u64) usize {
     const u = r.uintLessThan(u32, 2) << 29;
     const size = r.uintLessThan(u32, 4) << 22;
     const rr = (vm << 16) | (vn << 5) | vd;
-    out[0] = switch (r.uintLessThan(u32, 13)) {
+    out[0] = switch (r.uintLessThan(u32, 14)) {
         0, 1 => 0x0e20_0400 | q | u | size | (pick(r, u32, &.{ 0b10000, 0b10001, 0b00110, 0b00111, 0b01100, 0b01101, 0b10011, 0b00010, 0b10100, 0b10101, 0b10111, 0b01000, r.uintLessThan(u32, 24) }) << 11) | rr, // three same
         2 => 0x5e20_0400 | u | (if (r.uintLessThan(u32, 4) == 0) size else 3 << 22) | (pick(r, u32, &.{ 0b10000, 0b10001, 0b00110, 0b00111, 0b01100, 0b01000 }) << 11) | rr, // scalar three same
         3, 4 => 0x0e20_0800 | q | u | size | (pick(r, u32, &.{ 0, 1, 5, 8, 9, 10, 11, 18, 4 }) << 12) | (vn << 5) | vd, // two-reg misc
@@ -5089,6 +5145,8 @@ fn genArith(r: std.Random, out: []u32, pc: u64) usize {
         else 0x0f00_0000 | q | u | (r.uintLessThan(u32, 4) << 22) | (r.uintLessThan(u32, 8) << 20) | (pick(r, u32, &.{ 0, 4, 8, 2, 6, 10, 1 }) << 12) | (r.uintLessThan(u32, 2) << 11) | (vm << 16) | (vn << 5) | vd, // by element
         10 => edgeV(r),
         11 => 0x0e20_1c00 | q | (1 << 29) | (r.uintLessThan(u32, 4) << 22) | rr, // EOR, BSL, BIT, BIF
+        12 => if (r.boolean()) 0x0e80_9400 | q | u | rr // SDOT, UDOT (vector)
+        else 0x0f80_e000 | q | u | (r.uintLessThan(u32, 2) << 21) | (r.uintLessThan(u32, 2) << 11) | rr, // SDOT, UDOT (by element)
         else => 0x0f00_0400 | q | (r.uintLessThan(u32, 2) << 29) | (r.uintLessThan(u32, 8) << 16) | ((r.uintLessThan(u32, 6) * 2 + 1) << 12) | (r.uintLessThan(u32, 32) << 5) | vd, // ORR, BIC (immediate)
     };
     return 1;
