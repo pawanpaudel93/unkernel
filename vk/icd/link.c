@@ -25,6 +25,13 @@
 #ifndef AF_VSOCK
 #define AF_VSOCK 40
 #endif
+/* <linux/vm_sockets.h>; level AF_VSOCK, value an unsigned long long */
+#define KW_SO_VM_SOCKETS_BUFFER_SIZE 0
+#define KW_SO_VM_SOCKETS_BUFFER_MAX_SIZE 2
+/* The guest's vsock receive window: the host never has more than it in
+ * flight (js/core/vsock.ts), and Linux's default (256 KiB) made a larger
+ * submit reply wait for credit updates. A limit, not an allocation. */
+#define KW_VSOCK_RX_WINDOW (4ull << 20)
 struct kw_sockaddr_vm {
 	unsigned short svm_family, svm_reserved1;
 	unsigned int svm_port, svm_cid;
@@ -310,6 +317,17 @@ static int link_connect(void)
 		const char *c = strchr(spec + 6, ':');
 		a.svm_port = c ? strtoul(c + 1, NULL, 10) : 1018;
 		fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd >= 0) {
+			/* before connect: the request already carries the window; the
+			 * maximum first, or Linux refuses a size above it. A refusal
+			 * only leaves the default. */
+			unsigned long long sz = KW_VSOCK_RX_WINDOW, got = 0;
+			socklen_t len = sizeof got;
+			setsockopt(fd, AF_VSOCK, KW_SO_VM_SOCKETS_BUFFER_MAX_SIZE, &sz, sizeof sz);
+			setsockopt(fd, AF_VSOCK, KW_SO_VM_SOCKETS_BUFFER_SIZE, &sz, sizeof sz);
+			if (!getsockopt(fd, AF_VSOCK, KW_SO_VM_SOCKETS_BUFFER_SIZE, &got, &len))
+				kw_log("vsock receive window %llu bytes", got);
+		}
 		if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a) < 0) {
 			close(fd);
 			fd = -1;
