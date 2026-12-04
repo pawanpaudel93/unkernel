@@ -68,6 +68,7 @@ processes requests strictly in order.
  "subgroupSize":S,
  "texelBuffers":{"formats":{ "<VkFormat number>": bits, ... },"maxElements":N},   (Amendments, "Texel buffers")
  "submitRead":N,   (Amendments, "Reads at submit")
+ "cmdLists":1,   (Amendments, "Command lists")
  "external":{"token":T}}   (only where the host offers external present: Amendments, "External present")
 ```
 `subgroupSize`: the subgroup size the ICD reports, which the host
@@ -138,7 +139,9 @@ vkCmdExecuteCommands.
 ```
 {"op":"vkQueueSubmit","cmds":[{"c":"vkCmdBeginRenderPass",...},{"c":"vkCmdDraw",...},...],"r":N?}
 ```
-`cmds` is the concatenation of the submitted command buffers. Each
+`cmds` is the concatenation of the submitted command buffers (or
+`lists` names command buffers the host keeps: Amendments, "Command
+lists"). Each
 command's fields are the Vulkan parameter names (no `commandBuffer`);
 `vkCmdBeginRenderPass` flattens `renderPassBegin`; byte data
 (`vkCmdPushConstants.values`, `vkCmdUpdateBuffer.data`) is an array of
@@ -1113,3 +1116,43 @@ sides can (Amendments, "External present").
     marks, read back after the wait.
   - KWVK_STATS counts these bytes in the readback's KiB and their merge
     in its milliseconds.
+- Command lists (2026-12-04, ICD, host; amends "Command buffers and
+  submit", where every vkQueueSubmit carried its command buffers'
+  commands, so a command buffer recorded once and submitted often (an LLM
+  decode step, every token: 389 KiB of JSON) was built, sent and parsed
+  again each time):
+  - Hello: the reply carries `"cmdLists":1`. Without it (an older host)
+    the ICD sends `cmds` as before; an older ICD sends `cmds`, which the
+    host runs as before.
+  - `{"op":"vkQueueSubmit","lists":[L,...],...}` in place of `cmds` (a
+    submit with both loses the device). The commands run are the
+    concatenation of the entries' commands, in order, each command buffer
+    one entry (empty ones none), the same command buffer as often as it is
+    submitted: `{"id":N,"cmds":[...]}` runs the commands and keeps them as
+    the connection's object N (a new id: one in use, of any type, loses the
+    device), `{"id":N}` runs the commands kept as N, `{"cmds":[...]}` runs
+    them without keeping. A kept list is the commands alone: each run
+    resolves its ids, descriptor sets as updated by then, buffers and push
+    constants as a submit carrying them inline would, so it runs exactly as
+    resending the commands would. An `id` that names no kept list (never
+    sent, or destroyed) loses the device before anything of the submit
+    runs. `read`, `r` and the reply are unchanged.
+  - Lists are destroyed by `{"op":"destroy","ids":[N]}` (the host keeps no
+    GPU object for them) and with the connection.
+  - ICD: a command buffer not begun with ONE_TIME_SUBMIT gets a new id
+    (from the connection's id counter: ids are never reused) at the first
+    submit of each recording, which carries its commands; later submits
+    of the recording carry the id alone. ONE_TIME_SUBMIT command buffers go
+    as `{"cmds":[...]}`. The id is destroyed when the recording ends: at
+    vkBeginCommandBuffer, vkResetCommandBuffer, vkResetCommandPool (one
+    destroy for the pool), vkFreeCommandBuffers and vkDestroyCommandPool.
+    None of these may happen while the command buffer is pending (Vulkan),
+    so every submit naming the id, a held one ("Timeline semaphores")
+    included, is on the link before the destroy; the decision is made when
+    a submit is sent, under the queue lock. The submit flush, the
+    GPU-written marks, `read` and fences work from the command buffer's
+    recorded ranges as before. Command buffers an app never frees before
+    vkDestroyDevice (invalid in Vulkan) keep their lists until the
+    connection (the VkInstance) closes. KWVK_STATS's submit JSON is the
+    bytes sent, so the drop shows there; the host counts the runs of kept
+    lists in `listsReused`.
