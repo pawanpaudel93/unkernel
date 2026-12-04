@@ -21,7 +21,11 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   host-visible coherent, cached one with a malloc'd shadow; Device memory below),
   fences, semaphores, command recording and
   presentation are guest-side; every other object is made on the host by a
-  message. Command buffers go as JSON at submit; host-visible memory is
+  message. Command buffers go as JSON at submit; one recorded without
+  ONE_TIME_SUBMIT goes once per recording, under an id the later submits
+  name, where the host keeps command lists (the hello's `cmdLists`;
+  vk/PROTOCOL.md, Amendments, "Command lists": OpenVINO's plugin records
+  once and submits every token); host-visible memory is
   diffed and sent before each submit, over the ranges the submit's commands
   may read or write (vk/PROTOCOL.md, Amendments, "Submit flush"); the ranges of mapped buffers that
   submitted work may write (copy regions, storage buffers and storage
