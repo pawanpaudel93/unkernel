@@ -334,7 +334,7 @@ int main(void)
 	 * constant) on a float buffer of i + 1 */
 	VkBuffer fbuf;
 	VkDeviceMemory fmem;
-	host_buffer(&c, N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &fbuf, &fmem);
+	host_buffer(&c, N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &fbuf, &fmem);
 	float *pf;
 	CHECK(vkMapMemory(c.dev, fmem, 0, VK_WHOLE_SIZE, 0, (void **)&pf));
 	for (uint32_t i = 0; i < N; i++)
@@ -440,6 +440,38 @@ int main(void)
 	}
 	traced_lists(&named, &kept);
 	expect("the second reused buffer sent once, then named", lists ? kept - kept0 == 4 && named - named0 == 5 : 1);
+	/* one submit that reads part of what it writes: the CPU's new values,
+	 * a copy of the second quarter out, then a fill of the whole buffer. The
+	 * fill's write range is flushed around the copy's read range, which was
+	 * flushed already (before, inside, after): the copy sees the CPU's values */
+	{
+		VkBuffer cbuf;
+		VkDeviceMemory cmem;
+		host_buffer(&c, N * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &cbuf, &cmem);
+		float *pc;
+		CHECK(vkMapMemory(c.dev, cmem, 0, VK_WHOLE_SIZE, 0, (void **)&pc));
+		for (uint32_t i = 0; i < N; i++)
+			pf[i] = (float)(i + 7);
+		VkCommandBufferBeginInfo obi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+		CHECK(vkBeginCommandBuffer(lcb[1], &obi));
+		VkBufferCopy q = {N, N, N}; /* bytes: floats N/4 .. N/2 */
+		vkCmdCopyBuffer(lcb[1], fbuf, cbuf, 1, &q);
+		vkCmdPipelineBarrier(lcb[1], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &wl_barrier, 0, NULL, 0, NULL);
+		vkCmdFillBuffer(lcb[1], fbuf, 0, N * 4, three.u);
+		CHECK(vkEndCommandBuffer(lcb[1]));
+		CHECK(vkResetFences(c.dev, 1, &f1));
+		submit(&c, lcb[1], f1);
+		CHECK(vkWaitForFences(c.dev, 1, &f1, VK_TRUE, UINT64_MAX));
+		int bad = 0;
+		for (uint32_t i = 0; i < N; i++)
+			bad += pf[i] != 3.0f || (i >= N / 4 && i < N / 2 && pc[i] != (float)(i + 7));
+		printf("vk-compute: a copy of part of a buffer, then a fill of all of it, in one submit: %s (%d of %d wrong; copied v[%u] %g)\n",
+		       bad ? "FAIL" : "ok", bad, N, N / 4, pc[N / 4]);
+		fails += bad != 0;
+		vkUnmapMemory(c.dev, cmem);
+		vkDestroyBuffer(c.dev, cbuf, NULL);
+		vkFreeMemory(c.dev, cmem, NULL);
+	}
 	/* the other ends of a recording: a free, a pool reset, a pool destroy */
 	kept_id = traced_last_kept();
 	vkFreeCommandBuffers(c.dev, lpool, 1, &lcb[2]);
