@@ -106,6 +106,9 @@ struct kw_physical_device {
 	uint64_t max_buffer; /* WebGPU's maxBufferSize */
 	uint32_t ext_token; /* the hello's external.token: the host resolves external buffers (0: it does not) */
 	uint32_t subgroup_size; /* the hello's subgroupSize (1 without it) */
+	/* the hello's submitRead: the most bytes a vkQueueSubmit's reply carries
+	 * back (vk/PROTOCOL.md, Amendments, "Reads at submit"; 0: an older host) */
+	uint64_t submit_read;
 };
 struct kw_instance {
 	VK_LOADER_DATA loader;
@@ -167,6 +170,8 @@ struct kw_buffer {
 	struct kw_memory *mem;
 	VkDeviceSize offset;
 	struct kw_ranges dirty; /* what submitted work may have written: read back at the next wait (or map) */
+	uint64_t marked; /* the last submit (kw_device.seq) that added to `dirty` */
+	uint64_t have; /* the shadow holds the GPU's data as of this submit (the newest read merged) */
 	int fresh; /* bound while its memory had no last-sent copy */
 	struct kw_buffer *next, *prev;
 };
@@ -215,8 +220,22 @@ struct kw_dset {
 struct kw_dpool {
 	struct kw_dset *sets;
 };
+/* what a vkQueueSubmit's reply carries back: per range (in the order sent,
+ * the ranges of one buffer together), its buffer and bytes; `seq` is the
+ * submit's place in the queue (vk/PROTOCOL.md, Amendments, "Reads at submit") */
+struct kw_rdrange {
+	struct kw_buffer *buf;
+	uint32_t id;
+	VkDeviceSize off, size;
+};
+struct kw_rdlist {
+	uint64_t seq, total;
+	int n;
+	struct kw_rdrange r[];
+};
 struct kw_fence {
 	int signaled;
+	struct kw_rdlist *rd; /* its pending submit's reads, merged at the reply */
 	uint32_t r; /* pending submit reply */
 	uint32_t polls; /* vkGetFenceStatus calls that found r pending */
 	int held; /* its submit is held in the ICD (a wait before a signal): not sent yet */

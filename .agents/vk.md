@@ -25,8 +25,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   diffed and sent before each submit, over the ranges the submit's commands
   may read or write (vk/PROTOCOL.md, Amendments, "Submit flush"); the ranges of mapped buffers that
   submitted work may write (copy regions, storage buffers and storage
-  texel buffers the bound pipeline's SPIR-V may write, as bound) are read
-  back at fence waits. Its physical device is an
+  texel buffers the bound pipeline's SPIR-V may write, as bound) come back
+  in the reply of a submit with a fence where the host offers it
+  (vk/PROTOCOL.md, Amendments, "Reads at submit"), else are read back at fence waits. Its physical device is an
   integrated GPU whose limits, features and formats come from the host's
   hello reply (WebGPU's; texel buffer formats from its `texelBuffers`), as does its subgroup size (32; no subgroup
   operation, supportedStages 0, which Vulkan 1.1 does not allow: it wants
@@ -200,7 +201,10 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   139 s, 605 MiB); pushes the ICD under test (`--no-push`: the base's;
   `--kernel FILE`: another bundle). Steps: h (a raw hello over `kwbox
   vsock`), a (`vulkaninfo --summary` names kwvk), b (every
-  `$KW_BUILD/vk/vk-*` test program exits 0: compute, triangle, headless,
+  `$KW_BUILD/vk/vk-*` test program exits 0: compute (mapped results after
+  a fence wait, two submits in flight waited in reverse order, a fenced
+  submit then one without; no readBuffer at those waits where the submits
+  carry `read`), triangle, headless,
   dynamic state, threads, depth (also with vkCreateRenderPass2,
   depth-only layouts and an imageless framebuffer begun with two sets of
   views), flat varyings, loud failures: refused pipelines (a barrier in
@@ -380,7 +384,14 @@ vk/PROTOCOL.md, Amendments, "Device memory tracking", is the contract.
   buffers); GPU writes are known only from the
   commands, so the ICD tracks per buffer the byte ranges submitted work
   may write and reads them back when the app can look (a fence wait or
-  wait-idle for mapped memory, else at vkMapMemory). Storage buffers
+  wait-idle for mapped memory, else at vkMapMemory). A submit with a
+  fence signaled at its reply names those of mapped memory in its message
+  and the host copies them into that reply (the hello's `submitRead`;
+  vk/PROTOCOL.md, Amendments, "Reads at submit"): no readBuffer after the
+  wait. A reply never replaces data as new as its own (each buffer keeps
+  the queue position of its shadow's data; a readback at the same position
+  may since have had the CPU's values flushed over it) and clears a buffer's marks only when no
+  later submit added to them. Storage buffers
   count where Vulkan's consecutive binding updates put them (a write,
   copy or template entry spilling past a binding), at the range they were
   bound with plus the dynamic offset; texel buffers at their view's range
