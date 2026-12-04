@@ -19,9 +19,11 @@
 // and submitted four times, then recorded again with other push constants
 // and dispatch size, then once more ONE_TIME_SUBMIT, then submitted after
 // and before a one-time command buffer in one vkQueueSubmit (order kept):
-// each result checked (wide.comp, push constant n). Where the host keeps
-// command lists (vk/PROTOCOL.md, "Command lists"), the later submits of a
-// recording name its list; KWVK_TEST_CMD_LISTS=1 (for a host known to
+// each result checked (wide.comp, push constant n); then a free, a pool
+// reset and a pool destroy. Where the host keeps command lists
+// (vk/PROTOCOL.md, "Command lists"), the later submits of a recording name
+// its list, and a new begin, vkResetCommandBuffer, vkFreeCommandBuffers,
+// vkResetCommandPool and vkDestroyCommandPool send a destroy of it; KWVK_TEST_CMD_LISTS=1 (for a host known to
 // offer cmdLists) fails the test unless the trace shows that. Exit 0 on
 // success.
 #include <unistd.h>
@@ -74,6 +76,64 @@ static void traced_lists(int *named, int *kept)
 		}
 	}
 	fclose(f);
+}
+
+/* the id of the last list the trace's submits sent to keep (0: none) */
+static uint32_t traced_last_kept(void)
+{
+	uint32_t last = 0;
+	FILE *f = fopen(trace_path, "r");
+	if (!f)
+		return 0;
+	static char line[1 << 20];
+	while (fgets(line, sizeof line, f)) {
+		if (!strstr(line, "\"op\":\"vkQueueSubmit\",\"lists\":["))
+			continue;
+		for (const char *l = line; (l = strstr(l, "{\"id\":"));) {
+			char *e;
+			unsigned long id = strtoul(l + strlen("{\"id\":"), &e, 10);
+			l = e;
+			if (!strncmp(e, ",\"cmds\":[", 9))
+				last = (uint32_t)id;
+		}
+	}
+	fclose(f);
+	return last;
+}
+
+/* has the ICD sent a destroy of id? */
+static int traced_destroyed(uint32_t id)
+{
+	int found = 0;
+	FILE *f = fopen(trace_path, "r");
+	if (!f)
+		return 0;
+	static char line[1 << 20];
+	while (!found && fgets(line, sizeof line, f)) {
+		const char *l = strstr(line, "{\"op\":\"destroy\",\"ids\":[");
+		if (!l)
+			continue;
+		l += strlen("{\"op\":\"destroy\",\"ids\":[");
+		for (char *e; *l && *l != ']'; l = *e == ',' ? e + 1 : e) {
+			unsigned long v = strtoul(l, &e, 10);
+			if (e == l)
+				break;
+			found |= v == id;
+		}
+	}
+	fclose(f);
+	return found;
+}
+
+static void expect(const char *what, int ok);
+
+/* where the host keeps lists: the list last sent is destroyed by what `what` did */
+static void expect_unlisted(int lists, uint32_t id, const char *what)
+{
+	char msg[160];
+	snprintf(msg, sizeof msg, "%s destroys the list kept of it (id %u)", what, id);
+	if (lists)
+		expect(msg, id && traced_destroyed(id));
 }
 
 /* (5): wide.comp's pipeline, its set (the float buffer) and the mapping */
@@ -327,7 +387,9 @@ int main(void)
 	expect("4 submits of one recording: the list sent once, then named 3 times (or, without lists, neither)",
 	       lists ? kept - kept0 == 1 && named - named0 == 3 : kept == kept0 && named == named0);
 	/* recorded again (an implicit reset): other push constant and size */
+	uint32_t kept_id = traced_last_kept();
 	list_record(lcb[0], 0, N, N / 512 / 2); /* half the groups: the first half again */
+	expect_unlisted(lists, kept_id, "vkBeginCommandBuffer of a recorded command buffer");
 	submit(&c, lcb[0], VK_NULL_HANDLE);
 	CHECK(vkQueueWaitIdle(c.queue));
 	list_record(lcb[0], 0, N, N / 512); /* all of it */
@@ -338,7 +400,9 @@ int main(void)
 	traced_lists(&named, &kept);
 	expect("each new recording sent once, then named", lists ? kept - kept0 == 3 && named - named0 == 4 : kept == kept0 && named == named0);
 	/* reset, then one-time: inline */
+	kept_id = traced_last_kept();
 	CHECK(vkResetCommandBuffer(lcb[0], 0));
+	expect_unlisted(lists, kept_id, "vkResetCommandBuffer");
 	list_record(lcb[0], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, N, N / 512);
 	submit(&c, lcb[0], VK_NULL_HANDLE);
 	CHECK(vkQueueWaitIdle(c.queue));
@@ -356,7 +420,10 @@ int main(void)
 		VkCommandBufferBeginInfo obi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
 		CHECK(vkBeginCommandBuffer(lcb[1], &obi));
 		vkCmdPipelineBarrier(lcb[1], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &wl_barrier, 0, NULL, 0, NULL);
-		vkCmdFillBuffer(lcb[1], fbuf, 0, VK_WHOLE_SIZE, three.u);
+		/* the size, not VK_WHOLE_SIZE: hosts before the Command lists
+		 * commits lose the device at a patterned VK_WHOLE_SIZE fill (the
+		 * host check covers that one) */
+		vkCmdFillBuffer(lcb[1], fbuf, 0, N * 4, three.u);
 		CHECK(vkEndCommandBuffer(lcb[1]));
 		VkCommandBuffer two[2] = {lcb[order ? 2 : 1], lcb[order ? 1 : 2]};
 		VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 2, .pCommandBuffers = two};
@@ -373,7 +440,22 @@ int main(void)
 	}
 	traced_lists(&named, &kept);
 	expect("the second reused buffer sent once, then named", lists ? kept - kept0 == 4 && named - named0 == 5 : 1);
-	vkDestroyCommandPool(c.dev, lpool, NULL); /* destroys the lists the host keeps */
+	/* the other ends of a recording: a free, a pool reset, a pool destroy */
+	kept_id = traced_last_kept();
+	vkFreeCommandBuffers(c.dev, lpool, 1, &lcb[2]);
+	expect_unlisted(lists, kept_id, "vkFreeCommandBuffers");
+	list_record(lcb[0], 0, N, N / 512);
+	submit(&c, lcb[0], VK_NULL_HANDLE);
+	CHECK(vkQueueWaitIdle(c.queue));
+	kept_id = traced_last_kept();
+	CHECK(vkResetCommandPool(c.dev, lpool, 0));
+	expect_unlisted(lists, kept_id, "vkResetCommandPool");
+	list_record(lcb[0], 0, N, N / 512);
+	submit(&c, lcb[0], VK_NULL_HANDLE);
+	CHECK(vkQueueWaitIdle(c.queue));
+	kept_id = traced_last_kept();
+	vkDestroyCommandPool(c.dev, lpool, NULL);
+	expect_unlisted(lists, kept_id, "vkDestroyCommandPool");
 	vkUnmapMemory(c.dev, fmem);
 	vkDestroyDescriptorPool(c.dev, wdp, NULL);
 	vkDestroyPipeline(c.dev, wide, NULL);
