@@ -1683,9 +1683,11 @@ function submitCmds(c: Conn, msg: any): any[] {
 	if (!Array.isArray(lists)) throw new VkDeviceLost("lists is not an array");
 	if (msg.cmds !== undefined) throw new VkDeviceLost("a submit has both cmds and lists");
 	const parts: any[][] = [];
-	// each kept list is charged its share of the frame's JSON by command count
+	// the frame's whole JSON is charged to the lists it keeps, split by their
+	// command counts (inline entries are charged nothing, so they cannot
+	// shrink a kept list's share): what a frame keeps costs at least its size
 	let total = 0;
-	for (const l of lists) if (Array.isArray(l?.cmds)) total += l.cmds.length;
+	for (const l of lists) if (l?.id !== undefined && Array.isArray(l.cmds)) total += l.cmds.length;
 	let reused = 0;
 	for (const l of lists) {
 		const id = l?.id;
@@ -1696,7 +1698,7 @@ function submitCmds(c: Conn, msg: any): any[] {
 		} else if (cmds) {
 			// ids are never reused on a connection: one in use is the guest's bug, and replacing would destroy that object
 			if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff || c.objs.has(id)) throw new VkDeviceLost(`list id ${id} is not a new id`);
-			const bytes = Math.ceil((c.jsonBytes * cmds.length) / Math.max(1, total));
+			const bytes = total ? Math.ceil((c.jsonBytes * cmds.length) / total) : c.jsonBytes;
 			if (c.listBytes + bytes > c.listBytesMax) throw new VkDeviceLost(`list ${id}: the command lists kept would take over ${c.listBytesMax} bytes (${c.listBytes} kept; destroy lists no longer submitted)`);
 			try {
 				c.put(id, { t: "cmdList", cmds, bytes });
