@@ -15,12 +15,21 @@
 // at submit"), the waits of (1) and (2) send no readBuffer; else (an older
 // host) they do, counted in the ICD's KWVK_TRACE. KWVK_TEST_SUBMIT_READ=1
 // (for a host known to offer submitRead) fails the test unless the submits
-// carry "read". Exit 0 on success.
+// carry "read". (5) A command buffer recorded once (no ONE_TIME_SUBMIT)
+// and submitted four times, then recorded again with other push constants
+// and dispatch size, then once more ONE_TIME_SUBMIT, then submitted after
+// and before a one-time command buffer in one vkQueueSubmit (order kept):
+// each result checked (wide.comp, push constant n). Where the host keeps
+// command lists (vk/PROTOCOL.md, "Command lists"), the later submits of a
+// recording name its list; KWVK_TEST_CMD_LISTS=1 (for a host known to
+// offer cmdLists) fails the test unless the trace shows that. Exit 0 on
+// success.
 #include <unistd.h>
 
 #include "vk-common.h"
 
 #include "double_comp.h"
+#include "wide_comp.h"
 
 #define N 4096
 
@@ -39,6 +48,66 @@ static int traced(const char *pat)
 		n += strstr(line, pat) != NULL;
 	fclose(f);
 	return n;
+}
+
+/* command buffers of the trace's submits that name a kept list alone
+ * ({"id":N}: no command sent) and that send a list to keep
+ * ({"id":N,"cmds":[...]}) */
+static void traced_lists(int *named, int *kept)
+{
+	*named = *kept = 0;
+	FILE *f = fopen(trace_path, "r");
+	if (!f)
+		return;
+	static char line[1 << 20];
+	while (fgets(line, sizeof line, f)) {
+		if (!strstr(line, "\"op\":\"vkQueueSubmit\",\"lists\":["))
+			continue;
+		for (const char *l = line; (l = strstr(l, "{\"id\":"));) {
+			l += strlen("{\"id\":");
+			while (*l >= '0' && *l <= '9')
+				l++;
+			if (*l == '}')
+				++*named;
+			else if (!strncmp(l, ",\"cmds\":[", 9))
+				++*kept;
+		}
+	}
+	fclose(f);
+}
+
+/* (5): wide.comp's pipeline, its set (the float buffer) and the mapping */
+static struct wl {
+	VkPipeline pipe;
+	VkPipelineLayout pl;
+	VkDescriptorSet ds;
+	float *p;
+} wl;
+static const VkMemoryBarrier wl_barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+	.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+	.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+
+/* records v[i] *= 2 for i < n, in `groups` workgroups of 512 */
+static void list_record(VkCommandBuffer cb, VkCommandBufferUsageFlags flags, uint32_t n, uint32_t groups)
+{
+	VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
+	CHECK(vkBeginCommandBuffer(cb, &bi));
+	vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &wl_barrier, 0, NULL, 0, NULL);
+	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, wl.pipe);
+	vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, wl.pl, 0, 1, &wl.ds, 0, NULL);
+	vkCmdPushConstants(cb, wl.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &n);
+	vkCmdDispatch(cb, groups, 1, 1);
+	CHECK(vkEndCommandBuffer(cb));
+}
+
+/* v[i] == (i + 1) * lo for i < N / 2, (i + 1) * hi past it */
+static void list_expect(const char *what, float lo, float hi)
+{
+	int bad = 0;
+	for (uint32_t i = 0; i < N; i++)
+		bad += wl.p[i] != (float)(i + 1) * (i < N / 2 ? lo : hi);
+	printf("vk-compute: %s: %s (%d of %d wrong; v[0] %g, v[%u] %g)\n", what, bad ? "FAIL" : "ok", bad, N, wl.p[0], N - 1, wl.p[N - 1]);
+	fails += bad != 0;
 }
 
 /* p[i] == m * (i + 1) for every i */
@@ -200,6 +269,118 @@ int main(void)
 				   : "then the CPU's values flushed, the old fence waited: kept",
 			     p, m);
 	}
+
+	/* (5) command lists: wide.comp (v[i] *= 2 for i < n, n a push
+	 * constant) on a float buffer of i + 1 */
+	VkBuffer fbuf;
+	VkDeviceMemory fmem;
+	host_buffer(&c, N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &fbuf, &fmem);
+	float *pf;
+	CHECK(vkMapMemory(c.dev, fmem, 0, VK_WHOLE_SIZE, 0, (void **)&pf));
+	for (uint32_t i = 0; i < N; i++)
+		pf[i] = (float)(i + 1);
+	VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+	VkPipelineLayoutCreateInfo wlci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
+		.pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+	VkPipelineLayout wpl;
+	CHECK(vkCreatePipelineLayout(c.dev, &wlci, NULL, &wpl));
+	VkComputePipelineCreateInfo wci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+			.module = shader(&c, spv_wide_comp, sizeof spv_wide_comp), .pName = "main"},
+		.layout = wpl};
+	VkPipeline wide;
+	CHECK(vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &wci, NULL, &wide));
+	VkDescriptorPool wdp;
+	CHECK(vkCreateDescriptorPool(c.dev, &dpci, NULL, &wdp));
+	dsai.descriptorPool = wdp;
+	VkDescriptorSet wds;
+	CHECK(vkAllocateDescriptorSets(c.dev, &dsai, &wds));
+	VkDescriptorBufferInfo wbi = {fbuf, 0, VK_WHOLE_SIZE};
+	w.dstSet = wds;
+	w.pBufferInfo = &wbi;
+	vkUpdateDescriptorSets(c.dev, 1, &w, 0, NULL);
+	VkCommandPoolCreateInfo lpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0};
+	VkCommandPool lpool;
+	CHECK(vkCreateCommandPool(c.dev, &lpci, NULL, &lpool));
+	VkCommandBufferAllocateInfo lai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = lpool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 3};
+	VkCommandBuffer lcb[3]; /* the reused one, a one-time fill, a second reused one */
+	CHECK(vkAllocateCommandBuffers(c.dev, &lai, lcb));
+	wl = (struct wl){wide, wpl, wds, pf};
+	int named0, kept0, named, kept;
+	traced_lists(&named0, &kept0);
+	list_record(lcb[0], 0, N / 2, N / 512); /* the first half doubled */
+	for (int k = 0; k < 4; k++) {
+		CHECK(vkResetFences(c.dev, 1, &f1));
+		submit(&c, lcb[0], f1);
+		CHECK(vkWaitForFences(c.dev, 1, &f1, VK_TRUE, UINT64_MAX));
+	}
+	list_expect("a command buffer recorded once, submitted 4 times", 16, 1);
+	traced_lists(&named, &kept);
+	int lists = kept > kept0; /* the host keeps command lists */
+	printf("vk-compute: command lists %s (%d submits sent the list, %d named it)\n",
+	       lists ? "kept by the host" : "not offered (an older host: commands sent every time)", kept - kept0, named - named0);
+	const char *want_lists = getenv("KWVK_TEST_CMD_LISTS");
+	if (want_lists && !strcmp(want_lists, "1"))
+		expect("KWVK_TEST_CMD_LISTS=1: the host keeps command lists", lists);
+	expect("4 submits of one recording: the list sent once, then named 3 times (or, without lists, neither)",
+	       lists ? kept - kept0 == 1 && named - named0 == 3 : kept == kept0 && named == named0);
+	/* recorded again (an implicit reset): other push constant and size */
+	list_record(lcb[0], 0, N, N / 512 / 2); /* half the groups: the first half again */
+	submit(&c, lcb[0], VK_NULL_HANDLE);
+	CHECK(vkQueueWaitIdle(c.queue));
+	list_record(lcb[0], 0, N, N / 512); /* all of it */
+	for (int k = 0; k < 2; k++)
+		submit(&c, lcb[0], VK_NULL_HANDLE);
+	CHECK(vkQueueWaitIdle(c.queue));
+	list_expect("recorded again twice with other push constants and dispatch sizes", 128, 4);
+	traced_lists(&named, &kept);
+	expect("each new recording sent once, then named", lists ? kept - kept0 == 3 && named - named0 == 4 : kept == kept0 && named == named0);
+	/* reset, then one-time: inline */
+	CHECK(vkResetCommandBuffer(lcb[0], 0));
+	list_record(lcb[0], VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, N, N / 512);
+	submit(&c, lcb[0], VK_NULL_HANDLE);
+	CHECK(vkQueueWaitIdle(c.queue));
+	list_expect("reset, then recorded ONE_TIME_SUBMIT", 256, 8);
+	traced_lists(&named, &kept);
+	expect("a ONE_TIME_SUBMIT recording goes inline", lists ? kept - kept0 == 3 && named - named0 == 4 : 1);
+	/* one submit: a one-time fill to 3.0 and the second reused buffer (the
+	 * first half doubled), in both orders */
+	union {
+		float f;
+		uint32_t u;
+	} three = {.f = 3.0f};
+	list_record(lcb[2], 0, N / 2, N / 512);
+	for (int order = 0; order < 2; order++) {
+		VkCommandBufferBeginInfo obi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+		CHECK(vkBeginCommandBuffer(lcb[1], &obi));
+		vkCmdPipelineBarrier(lcb[1], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &wl_barrier, 0, NULL, 0, NULL);
+		vkCmdFillBuffer(lcb[1], fbuf, 0, VK_WHOLE_SIZE, three.u);
+		CHECK(vkEndCommandBuffer(lcb[1]));
+		VkCommandBuffer two[2] = {lcb[order ? 2 : 1], lcb[order ? 1 : 2]};
+		VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 2, .pCommandBuffers = two};
+		CHECK(vkResetFences(c.dev, 1, &f1));
+		CHECK(vkQueueSubmit(c.queue, 1, &si, f1));
+		CHECK(vkWaitForFences(c.dev, 1, &f1, VK_TRUE, UINT64_MAX));
+		int bad = 0;
+		for (uint32_t i = 0; i < N; i++)
+			bad += pf[i] != (order || i >= N / 2 ? 3.0f : 6.0f);
+		printf("vk-compute: %s: %s (%d of %d wrong; v[0] %g)\n",
+		       order ? "a kept list, then a one-time fill, in one submit" : "a one-time fill, then a kept list, in one submit", bad ? "FAIL" : "ok",
+		       bad, N, pf[0]);
+		fails += bad != 0;
+	}
+	traced_lists(&named, &kept);
+	expect("the second reused buffer sent once, then named", lists ? kept - kept0 == 4 && named - named0 == 5 : 1);
+	vkDestroyCommandPool(c.dev, lpool, NULL); /* destroys the lists the host keeps */
+	vkUnmapMemory(c.dev, fmem);
+	vkDestroyDescriptorPool(c.dev, wdp, NULL);
+	vkDestroyPipeline(c.dev, wide, NULL);
+	vkDestroyPipelineLayout(c.dev, wpl, NULL);
+	vkDestroyShaderModule(c.dev, wci.stage.module, NULL);
+	vkDestroyBuffer(c.dev, fbuf, NULL);
+	vkFreeMemory(c.dev, fmem, NULL);
 
 	vkDestroyFence(c.dev, f1, NULL);
 	vkDestroyFence(c.dev, f2, NULL);
