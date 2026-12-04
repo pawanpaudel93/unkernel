@@ -35,6 +35,8 @@ class Upload {
 }
 
 const MAX_UPLOAD = 1 << 28;
+/** the most bytes of a vkCmdFillBuffer pattern in the upload buffer (scanSize) */
+const FILL_CHUNK = 1 << 16;
 
 // commands that cannot change which pipeline variant a draw uses (the draw lookup memo survives them)
 const NO_VARIANT_CHANGE = new Set([
@@ -75,7 +77,8 @@ function scanSize(cmds: any[]): number {
 				n += ((len(k.data) | 0) + 7) & ~3;
 				break;
 			case "vkCmdFillBuffer":
-				if (k.data && !isWhole(k.size) && k.size > 0) n += (Math.min(k.size, MAX_UPLOAD) + 7) & ~3;
+				// one chunk of the pattern, copied as often as the fill needs (a VK_WHOLE_SIZE fill's size is not known here)
+				if (k.data && (isWhole(k.size) || k.size > 0)) n += ((isWhole(k.size) ? FILL_CHUNK : Math.min(k.size, FILL_CHUNK)) + 7) & ~3;
 				break;
 			case "vkCmdCopyQueryPoolResults":
 				n += 8;
@@ -1341,9 +1344,11 @@ class Exec {
 				if (!(off >= 0 && size >= 0 && off + size <= b.buf.size)) throw new Error("fill out of range");
 				if (!k.data) this.enc.clearBuffer(b.buf, off, size);
 				else {
-					const words = new Uint32Array(size >> 2).fill(k.data >>> 0);
+					// the pattern once (at most FILL_CHUNK bytes, as scanSize counted), copied over the range
+					const chunk = Math.min(size, FILL_CHUNK);
+					const words = new Uint32Array(chunk >> 2).fill(k.data >>> 0);
 					const src = this.up.alloc(new Uint8Array(words.buffer), 4);
-					this.enc.copyBufferToBuffer(this.up.buf, src, b.buf, off, size);
+					for (let at = 0; at < size; at += chunk) this.enc.copyBufferToBuffer(this.up.buf, src, b.buf, off + at, Math.min(chunk, size - at));
 				}
 				break;
 			}

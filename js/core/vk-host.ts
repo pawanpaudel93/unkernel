@@ -193,6 +193,13 @@ const NO_FLIP_ENGINES = new Set(["wgpu-hal"]);
 /** Limits on what one guest stream may make the host hold (the guest is untrusted). */
 export const VK_MAX_FRAME = 1 << 28;
 export const VK_MAX_OBJECTS = 1 << 20;
+/**
+ * The most JSON bytes of command lists one connection keeps (vk/PROTOCOL.md,
+ * Amendments, "Command lists"): inline commands are freed after their
+ * submit, kept ones only when the guest destroys them. OpenVINO keeps a few
+ * lists of ~389 KiB; past this the device is lost.
+ */
+export const VK_MAX_LIST_BYTES = 1 << 28;
 /** The most bytes a vkQueueSubmit's reply carries back (the hello's submitRead; vk/PROTOCOL.md, Amendments, "Reads at submit"). */
 export const VK_SUBMIT_READ_MAX = 1 << 26;
 /** Frames above this get a buffer of their own while they arrive. */
@@ -551,6 +558,11 @@ export class Conn implements VkConnection {
 	pending = new Set<number>();
 	/** settles once the WebGPU validation of every submit so far is known (a failed one lost the device first) */
 	checked: Promise<unknown> = Promise.resolve();
+	/** the JSON bytes of the message being handled (its handler's synchronous part) */
+	jsonBytes = 0;
+	/** JSON bytes of the command lists this connection keeps, and the most it may (vk/PROTOCOL.md, Amendments, "Command lists") */
+	listBytes = 0;
+	listBytesMax = VK_MAX_LIST_BYTES;
 	/** a timestamp read earlier than the one before it was raised (logged once) */
 	tsRaised = false;
 
@@ -683,7 +695,7 @@ export class Conn implements VkConnection {
 		}
 		const rest = body.subarray(Math.min(padded, body.length));
 		const bin = owned ? rest : rest.slice();
-		this.chain = this.chain.then(() => this.run(msg, bin));
+		this.chain = this.chain.then(() => this.run(msg, bin, jlen));
 	}
 
 	close(): void {
@@ -760,7 +772,7 @@ export class Conn implements VkConnection {
 		}
 	}
 
-	async run(msg: any, bin: Uint8Array): Promise<void> {
+	async run(msg: any, bin: Uint8Array, jsonBytes = 0): Promise<void> {
 		if (this.closed) return;
 		if (!msg || typeof msg !== "object" || Array.isArray(msg)) msg = { op: "?" };
 		if (msg.r !== undefined && !(Number.isInteger(msg.r) && msg.r > 0)) msg.r = 0;
@@ -772,6 +784,7 @@ export class Conn implements VkConnection {
 		try {
 			const h = (handlers as any)[op];
 			if (!h) throw new Error("unsupported op");
+			this.jsonBytes = jsonBytes;
 			out = h(this, msg, bin);
 			if (out && typeof out.then === "function") out = await out;
 		} catch (e) {
@@ -833,6 +846,7 @@ export class Conn implements VkConnection {
 			this.r.gpuDestroy(o.results);
 		}
 		if (o.t === "bufferView") this.r.gpuDestroy(o.params);
+		if (o.t === "cmdList") this.listBytes -= o.bytes;
 	}
 
 	// --- views -----------------------------------------------------------
@@ -1669,6 +1683,10 @@ function submitCmds(c: Conn, msg: any): any[] {
 	if (!Array.isArray(lists)) throw new VkDeviceLost("lists is not an array");
 	if (msg.cmds !== undefined) throw new VkDeviceLost("a submit has both cmds and lists");
 	const parts: any[][] = [];
+	// each kept list is charged its share of the frame's JSON by command count
+	let total = 0;
+	for (const l of lists) if (Array.isArray(l?.cmds)) total += l.cmds.length;
+	let reused = 0;
 	for (const l of lists) {
 		const id = l?.id;
 		let cmds = l?.cmds;
@@ -1678,8 +1696,11 @@ function submitCmds(c: Conn, msg: any): any[] {
 		} else if (cmds) {
 			// ids are never reused on a connection: one in use is the guest's bug, and replacing would destroy that object
 			if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff || c.objs.has(id)) throw new VkDeviceLost(`list id ${id} is not a new id`);
+			const bytes = Math.ceil((c.jsonBytes * cmds.length) / Math.max(1, total));
+			if (c.listBytes + bytes > c.listBytesMax) throw new VkDeviceLost(`list ${id}: the command lists kept would take over ${c.listBytesMax} bytes (${c.listBytes} kept; destroy lists no longer submitted)`);
 			try {
-				c.put(id, { t: "cmdList", cmds });
+				c.put(id, { t: "cmdList", cmds, bytes });
+				c.listBytes += bytes;
 			} catch (e) {
 				throw new VkDeviceLost(`list ${id}: ${(e as Error).message}`);
 			}
@@ -1687,10 +1708,12 @@ function submitCmds(c: Conn, msg: any): any[] {
 			const o = c.objs.get(id);
 			if (o?.t !== "cmdList") throw new VkDeviceLost(`no command list ${id}${o ? ` (object ${id} is a ${o.t})` : " (never sent, or destroyed)"}`);
 			cmds = o.cmds;
-			c.stats.listsReused++;
+			reused++;
 		}
 		parts.push(cmds);
 	}
+	// counted once every entry is known to be good
+	c.stats.listsReused += reused;
 	return parts.length === 1 ? parts[0]! : parts.flat();
 }
 

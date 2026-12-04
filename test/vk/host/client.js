@@ -1718,6 +1718,23 @@ async function hostCases(device, adapter) {
 		check("read-only storage binding at offset 4480 in a dispatch", o.every((v, i) => v === init[1120 + i]) && !cl.closedByHost, `${o[0]} ${o[63]} | lost ${cl.lost}`);
 		cl.conn.close();
 	}
+	// vkCmdFillBuffer with a pattern over VK_WHOLE_SIZE (vk-compute's) and
+	// past the upload chunk: the pattern goes once, copied over the range
+	{
+		const cl = fresh();
+		cl.post({ op: "vkCreateBuffer", id: 10, size: 300000, usage: 0x20 });
+		cl.post({ op: "vkCreateBuffer", id: 11, size: 200000, usage: 0x20 });
+		await cl.req({ op: "vkQueueSubmit", cmds: [
+			{ c: "vkCmdFillBuffer", dstBuffer: 10, dstOffset: 4, size: -1, data: 0x40400000 },
+			{ c: "vkCmdFillBuffer", dstBuffer: 11, dstOffset: 0, size: 131076, data: 7 },
+		] });
+		const a = words((await cl.req({ op: "readBuffer", buffer: 10, offset: 0, size: 300000 })).bin);
+		const b = words((await cl.req({ op: "readBuffer", buffer: 11, offset: 0, size: 200000 })).bin);
+		const badA = a.findIndex((v, i) => v !== (i ? 0x40400000 : 0));
+		const badB = b.findIndex((v, i) => v !== (i < 131076 / 4 ? 7 : 0));
+		check("vkCmdFillBuffer with a pattern: VK_WHOLE_SIZE, and over 64 KiB", badA < 0 && badB < 0 && !cl.closedByHost, `word ${badA} ${a[badA]}, ${badB} ${b[badB]} | lost ${cl.lost}`);
+		cl.conn.close();
+	}
 	// Reads at submit (vk/PROTOCOL.md, Amendments): the hello offers
 	// submitRead; a submit's reply carries the ranges its `read` names as they
 	// are after its commands (two submits in flight: each its own), packed in
@@ -1812,7 +1829,8 @@ async function hostCases(device, adapter) {
 			every(m1, () => 10) && every(m2, () => 5) && every(m3, () => 20) && every(m4, () => 40) && !ll.closedByHost, `${m1[0]} ${m2[0]} ${m3[0]} ${m4[0]} | lost ${ll.lost}`);
 		const d0 = ll.conn.stats.dispatches;
 		ll.post({ op: "destroy", ids: [22] });
-		const gone = await submit([fill5, { id: 22 }]).then(() => "answered", (e) => `err ${e.message}`);
+		// a list with a dispatch first: had anything run, the count would show it
+		const gone = await submit([{ id: 21 }, fill5, { id: 22 }]).then(() => "answered", (e) => `err ${e.message}`);
 		check("command lists: a destroyed list's id loses the device, nothing runs",
 			/no command list 22/.test(ll.lost) && gone.startsWith("err ") && ll.closedByHost === 1 && ll.conn.stats.dispatches === d0, `${gone} | lost ${ll.lost} | ${ll.conn.stats.dispatches - d0} dispatches`);
 		for (const [what, msg, why] of [
@@ -1824,6 +1842,26 @@ async function hostCases(device, adapter) {
 			doubler(cb);
 			const got = await cb.req({ op: "vkQueueSubmit", ...msg }).then(() => "answered", (e) => `err ${e.message}`);
 			check(`command lists: ${what} loses the device, nothing runs`, why.test(cb.lost) && got.startsWith("err ") && cb.closedByHost === 1 && cb.conn.stats.dispatches === 0, `${got} | lost ${cb.lost}`);
+		}
+		// the kept lists' JSON is limited per connection (listBytesMax, lowered
+		// here): destroying a list gives its bytes back; past the limit the
+		// device is lost and nothing runs
+		{
+			const cb = fresh();
+			doubler(cb);
+			cb.conn.listBytesMax = 2000;
+			await cb.req({ op: "vkQueueSubmit", lists: [{ id: 20, cmds: cmds() }] });
+			const one = cb.conn.listBytes;
+			cb.post({ op: "destroy", ids: [20] });
+			await sync(cb);
+			const freed = cb.conn.listBytes;
+			const d1 = cb.conn.stats.dispatches;
+			const many = [];
+			for (let i = 0; i < 30; i++) many.push(...cmds());
+			const over = await cb.req({ op: "vkQueueSubmit", lists: [{ id: 21, cmds: many }] }).then(() => "answered", (e) => `err ${e.message}`);
+			check("command lists: kept JSON counted per connection, given back at destroy, past the limit the device is lost",
+				one > 100 && one < 2000 && freed === 0 && /would take over 2000 bytes/.test(cb.lost) && over.startsWith("err ") && cb.conn.stats.dispatches === d1,
+				`${one} then ${freed} bytes | ${over} | lost ${cb.lost}`);
 		}
 		// what a kept list saves, on a submit shaped like an LLM decode
 		// token's (1700 dispatches, each binding its pipeline and one of two

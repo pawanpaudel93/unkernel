@@ -1140,7 +1140,12 @@ sides can (Amendments, "External present").
     sent, or destroyed) loses the device before anything of the submit
     runs. `read`, `r` and the reply are unchanged.
   - Lists are destroyed by `{"op":"destroy","ids":[N]}` (the host keeps no
-    GPU object for them) and with the connection.
+    GPU object for them) and with the connection. A connection keeps at
+    most 256 MiB of them, counted as each list's share (by command count)
+    of the JSON of the frame that sent it; a list past that loses the
+    device (inline commands are freed after their submit, kept ones only
+    when destroyed: a guest that never destroys them would grow the page's
+    heap without end). OpenVINO keeps a few lists of ~389 KiB.
   - ICD: a command buffer not begun with ONE_TIME_SUBMIT gets a new id
     (from the connection's id counter: ids are never reused) at the first
     submit of each recording, which carries its commands; later submits
