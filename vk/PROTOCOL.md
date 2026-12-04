@@ -1139,8 +1139,9 @@ sides can (Amendments, "External present").
     runs. `read`, `r` and the reply are unchanged.
   - Lists are destroyed by `{"op":"destroy","ids":[N]}` (the host keeps no
     GPU object for them) and with the connection. A connection keeps at
-    most 256 MiB of them, counted as each list's share (by command count)
-    of the JSON of the frame that sent it; a list past that loses the
+    most 256 MiB of them: the whole JSON of a frame that keeps lists is
+    charged to the lists it keeps (inline entries nothing), split by their
+    command counts; a list past that loses the
     device (inline commands are freed after their submit, kept ones only
     when destroyed: a guest that never destroys them would grow the page's
     heap without end).
