@@ -106,7 +106,8 @@ HOST_COHERENT (a malloc'd shadow); no DEVICE_LOCAL | HOST_VISIBLE type
   sets bound at a draw or dispatch) and reads them back into the shadow
   (and the last-sent copy) when a fence wait, vkQueueWaitIdle or
   vkDeviceWaitIdle completes, at vkMapMemory and at
-  vkInvalidateMappedMemoryRanges (Amendments, "Device memory tracking").
+  vkInvalidateMappedMemoryRanges (Amendments, "Device memory tracking"),
+  unless a submit's reply brought them (Amendments, "Reads at submit").
 
 ## Objects (host-side)
 
@@ -1062,7 +1063,7 @@ sides can (Amendments, "External present").
     not decorated NonWritable), GPU-written there for readback. The same
     scan recognizes plain storage buffers that the module never writes,
     so they are not read back after a fence wait.
-- Reads at submit (2026-12-04, host; amends "Device memory tracking",
+- Reads at submit (2026-12-04, ICD, host; amends "Device memory tracking",
   "Fences at submit" and "ICD (2026-11-24): readBuffer is sent per
   GPU-written range", where what a submit wrote to mapped memory came
   back only by readBuffer after the wait: a second copy and GPU
@@ -1070,8 +1071,9 @@ sides can (Amendments, "External present").
   token for an LLM decode that reads its 785 KiB of logits back):
   - Hello: the reply carries `"submitRead":N`, the most bytes one
     submit's reply carries back (the host's 64 MiB or its maxBufferSize,
-    the smaller). An older ICD sends no `read`, which the host answers as
-    before.
+    the smaller). Without it (an older host) the ICD sends no `read` and
+    reads back after the wait as before; an older ICD sends none, which
+    the host answers as before.
   - `{"op":"vkQueueSubmit","cmds":[...],"read":[{"buffer":id,"offset":o,"size":s},...],"r":N}`:
     offsets and sizes multiples of 4, sizes above 0, each range inside
     the buffer's Vulkan size rounded up to 4, at most N bytes in all. The
@@ -1085,3 +1087,29 @@ sides can (Amendments, "External present").
     ranges as this submit left them, whatever later submits do. A submit
     without `read` (or with an empty one) is answered as before, without
     binary.
+  - ICD: `read` goes only with a fence signaled at the reply (a submit
+    that may write host-visible memory, or `KWVK_FENCE_SYNC=1`) to a host
+    that offers it. It names, for each buffer the submit marks
+    GPU-written whose memory has a shadow and is mapped at the submit
+    (the rule of a wait's readback), every range the buffer has marked,
+    earlier submits' included, widened to 4 bytes as readBuffer ranges
+    are; whole buffers or none, at most 64 ranges and N bytes (the rest
+    is read back after the wait as before).
+  - At the reply, which the thread that takes it handles (a fence wait,
+    vkGetFenceStatus, vkResetFences, vkDestroyFence, the fence's next
+    vkQueueSubmit), before the fence is signaled: the bytes are merged
+    into the shadows as a readback's are (a word the CPU changed since
+    the last flush keeps the CPU's value). Each buffer keeps the queue
+    position its shadow's GPU data is as of (the newest submit reply or
+    readBuffer merged); a reply not newer than that is dropped for the
+    buffer (a readback at the same position already holds what the
+    submit wrote, and the CPU may have flushed new values since). A buffer's marks are cleared only when no later submit marked
+    it; else they stay, for that submit's reply or the readback after
+    its wait (the later data wins). The readback after the wait then
+    finds nothing marked for these buffers. A reply's merge and a
+    readback (its requests, the wait for their replies and the merge) do
+    not overlap, so a readback's data is never older than a reply merged
+    before it. A reply whose binary is not the size asked leaves the
+    marks, read back after the wait.
+  - KWVK_STATS counts these bytes in the readback's KiB and their merge
+    in its milliseconds.
