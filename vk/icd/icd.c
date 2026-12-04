@@ -1019,6 +1019,57 @@ static void flush_list(struct kw_device *d, const struct kw_written *l, size_t n
 	}
 }
 
+/* [lo, hi) of b's writes minus what the reads of these command buffers
+ * flushed just before: a storage binding is on both lists, and comparing
+ * its bytes again found only CPU writes racing vkQueueSubmit */
+static void flush_unread(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint32_t ncb, struct kw_buffer *b, uint64_t lo, uint64_t hi)
+{
+	uint64_t cur = lo;
+	while (cur < hi) {
+		uint64_t next = hi; /* the start of the next range read past cur */
+		int inside = 0;
+		for (uint32_t k = 0; k < ncb && !inside; k++)
+			for (size_t i = 0; i < cbs[k]->nreads && !inside; i++) {
+				if (cbs[k]->reads[i].buf != b)
+					continue;
+				const struct kw_ranges *r = &cbs[k]->reads[i].r;
+				for (int q = 0; q < r->n; q++) {
+					if (r->lo[q] <= cur && cur < r->hi[q]) {
+						cur = r->hi[q];
+						inside = 1;
+						break;
+					}
+					if (r->lo[q] > cur && r->lo[q] < next)
+						next = r->lo[q];
+				}
+			}
+		if (inside)
+			continue;
+		send_diff_range(d, b, cur, next);
+		cur = next;
+	}
+}
+
+/* with d->mu held: CPU writes to what these command buffers may read or
+ * write, each byte compared once */
+static void flush_cmdbufs(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint32_t ncb)
+{
+	for (uint32_t k = 0; k < ncb; k++)
+		flush_list(d, cbs[k]->reads, cbs[k]->nreads);
+	for (uint32_t k = 0; k < ncb; k++)
+		for (size_t i = 0; i < cbs[k]->nwritten; i++) {
+			struct kw_buffer *b = cbs[k]->written[i].buf;
+			/* the buffer may have been destroyed since recording: check it is listed */
+			struct kw_buffer *x = d->buffers;
+			while (x && x != b)
+				x = x->next;
+			if (!x || !b->mem || !b->mem->touched)
+				continue;
+			for (int q = 0; q < cbs[k]->written[i].r.n; q++)
+				flush_unread(d, cbs, ncb, b, cbs[k]->written[i].r.lo[q], cbs[k]->written[i].r.hi[q]);
+		}
+}
+
 void kw_ranges_add(struct kw_ranges *r, VkDeviceSize lo, VkDeviceSize hi)
 {
 	if (lo >= hi)
@@ -3791,10 +3842,7 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 	/* host-visible memory: CPU writes to what these commands may read or
 	 * write, not every mapped byte (ggml keeps hundreds of MiB mapped) */
 	int64_t t0 = kw_now();
-	for (uint32_t k = 0; k < ncb; k++) {
-		flush_list(d, cbs[k]->reads, cbs[k]->nreads);
-		flush_list(d, cbs[k]->written, cbs[k]->nwritten);
-	}
+	flush_cmdbufs(d, cbs, ncb);
 	kw_stats.flush_ns += kw_now() - t0;
 	t0 = kw_now();
 	struct jb j = {0};
