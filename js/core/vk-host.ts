@@ -103,6 +103,8 @@ export interface VkStats {
 	encodeMs: number;
 	/** CPU time spent parsing frames (JSON), ms */
 	parseMs: number;
+	/** command buffers a submit named by a list the host kept, instead of sending their commands again (vk/PROTOCOL.md, Amendments, "Command lists") */
+	listsReused: number;
 	/** gauge: guest objects alive (ids held) */
 	liveObjects: number;
 	/** gauge: GPU buffers and textures held for guests, deferred destroys included (renderer-wide) */
@@ -116,7 +118,7 @@ export interface VkStats {
 const GAUGES = new Set(["liveObjects", "liveGpu"]);
 
 export function newStats(): VkStats {
-	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0 };
+	return { messages: 0, submits: 0, draws: 0, dispatches: 0, presents: 0, bytesWritten: 0, bytesRead: 0, translations: 0, translateMs: 0, pipelines: 0, errors: 0, lost: 0, encodeMs: 0, parseMs: 0, listsReused: 0, liveObjects: 0, liveGpu: 0, externalPresents: 0, externalImages: 0 };
 }
 
 /** wland's ExternalRef (protocol/wland-external-buffer-v1.xml): the id, as the ICD made it, is (token << 32) | export id. */
@@ -1650,6 +1652,48 @@ function submitReads(c: Conn, read: any): { copies: SubmitReads["copies"]; total
 	return { copies, total };
 }
 
+/**
+ * A vkQueueSubmit's commands (vk/PROTOCOL.md, Amendments, "Command lists"):
+ * `cmds` as sent (an older ICD, or a host without cmdLists), or the
+ * concatenation of its `lists` in order: `{id, cmds}` runs the commands and
+ * keeps them as the connection's object `id` (a "cmdList", destroyed like
+ * any object), `{id}` runs those kept, `{cmds}` runs them without keeping.
+ * The kept array is the parsed one, which nothing changes (vk-exec.ts reads
+ * commands only), so a run of it sees the descriptor sets, buffers and push
+ * constants as they are then, as a resent copy would. An unknown id or a
+ * malformed entry loses the device (nothing runs).
+ */
+function submitCmds(c: Conn, msg: any): any[] {
+	const lists = msg.lists;
+	if (lists === undefined) return msg.cmds || [];
+	if (!Array.isArray(lists)) throw new VkDeviceLost("lists is not an array");
+	if (msg.cmds !== undefined) throw new VkDeviceLost("a submit has both cmds and lists");
+	const parts: any[][] = [];
+	for (const l of lists) {
+		const id = l?.id;
+		let cmds = l?.cmds;
+		if (cmds !== undefined && !Array.isArray(cmds)) throw new VkDeviceLost("a list's cmds is not an array");
+		if (id === undefined) {
+			if (!cmds) throw new VkDeviceLost("a list without id or cmds");
+		} else if (cmds) {
+			// ids are never reused on a connection: one in use is the guest's bug, and replacing would destroy that object
+			if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff || c.objs.has(id)) throw new VkDeviceLost(`list id ${id} is not a new id`);
+			try {
+				c.put(id, { t: "cmdList", cmds });
+			} catch (e) {
+				throw new VkDeviceLost(`list ${id}: ${(e as Error).message}`);
+			}
+		} else {
+			const o = c.objs.get(id);
+			if (o?.t !== "cmdList") throw new VkDeviceLost(`no command list ${id}${o ? ` (object ${id} is a ${o.t})` : " (never sent, or destroyed)"}`);
+			cmds = o.cmds;
+			c.stats.listsReused++;
+		}
+		parts.push(cmds);
+	}
+	return parts.length === 1 ? parts[0]! : parts.flat();
+}
+
 type Handler = (c: Conn, msg: any, bin: Uint8Array) => Reply | Deferred | undefined | Promise<Reply | Deferred | undefined>;
 
 const handlers: Record<string, Handler> = {
@@ -1688,6 +1732,8 @@ const handlers: Record<string, Handler> = {
 				subgroupSize: c.subgroupSize,
 				// a submit's reply carries what it wrote to mapped memory (vk/PROTOCOL.md, Amendments, "Reads at submit")
 				submitRead: Math.min(VK_SUBMIT_READ_MAX, dev.limits.maxBufferSize),
+				// a submit names a command buffer's commands sent earlier (vk/PROTOCOL.md, Amendments, "Command lists")
+				cmdLists: 1,
 				...(c.token ? { external: { token: c.token } } : {}),
 			},
 		};
@@ -2175,6 +2221,7 @@ const handlers: Record<string, Handler> = {
 		c.stats.submits++;
 		// the ranges the reply carries, checked before anything runs
 		const reads = submitReads(c, msg.read);
+		const cmds = submitCmds(c, msg);
 		// a command the host cannot encode throws VkDeviceLost (nothing of the
 		// submit runs); a WebGPU validation error drops the whole submit: both
 		// lose the device rather than leave the guest with missing results
@@ -2184,9 +2231,9 @@ const handlers: Record<string, Handler> = {
 		try {
 			if (reads) {
 				stage = c.dev.createBuffer({ size: Math.max(4, reads.total), usage: BU.MAP_READ | BU.COPY_DST, label: "kwvk submit read" });
-				done = runSubmit(c, msg.cmds || [], { stage, copies: reads.copies });
+				done = runSubmit(c, cmds, { stage, copies: reads.copies });
 			} else {
-				done = runSubmit(c, msg.cmds || []);
+				done = runSubmit(c, cmds);
 			}
 		} catch (e) {
 			stage?.destroy();

@@ -1765,6 +1765,97 @@ async function hostCases(device, adapter) {
 		const refused = await cr.req({ op: "vkQueueSubmit", cmds: cmds(1 << 20), read }).then((r) => `answered, ${r.bin.length} bytes`, (e) => `err ${e.message}`);
 		check("reads at submit: a submit WebGPU refuses loses the device, no bytes come", /vkQueueSubmit/.test(cr.lost) && refused.startsWith("err ") && cr.closedByHost === 1, `${refused} | lost ${cr.lost}`);
 		for (const c2 of [cl, cr]) c2.conn.close();
+
+		// Command lists (vk/PROTOCOL.md, Amendments): the hello offers
+		// cmdLists; a list sent once runs again by its id, seeing descriptor
+		// sets as they are then; a new recording comes under a new id; lists
+		// and inline commands of one submit run in their order; inline cmds
+		// still work; an unknown or destroyed id, an id in use or cmds next
+		// to lists lose the device with nothing run
+		const ll = fresh();
+		const lh = (await ll.req({ op: "hello", version: 1 })).json;
+		doubler(ll);
+		const submit = (lists) => ll.req({ op: "vkQueueSubmit", lists });
+		const fill = (buffer, data) => ({ c: "vkCmdFillBuffer", dstBuffer: buffer, dstOffset: 0, size: 256, data });
+		const readBack = async (buffer) => words((await ll.req({ op: "readBuffer", buffer, offset: 0, size: 256 })).bin);
+		const every = (w, f) => w.length === 64 && w.every((v, i) => v === f(i));
+		await submit([{ id: 20, cmds: cmds() }]);
+		await submit([{ id: 20 }]);
+		await submit([{ id: 20 }]);
+		const x8 = await readBack(10);
+		check("command lists: the hello's cmdLists; a list sent once runs again by its id",
+			lh.cmdLists === 1 && every(x8, (i) => (i + 1) * 8) && ll.conn.stats.listsReused === 2 && !ll.closedByHost, `${x8[0]} ${x8[63]} | reused ${ll.conn.stats.listsReused} | lost ${ll.lost}`);
+		// the set now names buffer 12: the kept list sees it
+		ll.post({ op: "vkCreateBuffer", id: 12, size: 256, usage: 0x20 });
+		ll.post({ op: "writeBuffer", buffer: 12, offset: 0 }, u8(new Uint32Array(64).map((_, i) => i + 1)));
+		ll.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 7, bufferInfo: [{ buffer: 12, offset: 0, range: -1 }] }] });
+		await submit([{ id: 20 }]);
+		const b12 = await readBack(12), b10 = await readBack(10);
+		check("command lists: a kept list sees descriptor sets as updated since", every(b12, (i) => (i + 1) * 2) && every(b10, (i) => (i + 1) * 8), `${b12[0]} ${b10[0]} | lost ${ll.lost}`);
+		// re-recorded: the old id destroyed, the new commands under a new id
+		ll.post({ op: "destroy", ids: [20] });
+		await submit([{ id: 21, cmds: [fill(12, 3), ...cmds()] }]);
+		await submit([{ id: 21 }]);
+		const re = await readBack(12);
+		check("command lists: a new recording under a new id runs its own commands", every(re, () => 6), `${re[0]} ${re[63]} | lost ${ll.lost}`);
+		// one submit mixes inline commands and lists, in order
+		const fill5 = { cmds: [fill(12, 5)] };
+		await submit([fill5, { id: 22, cmds: cmds() }]);
+		const m1 = await readBack(12);
+		await submit([{ id: 22 }, fill5]);
+		const m2 = await readBack(12);
+		await submit([fill5, { id: 22 }, { id: 22 }]);
+		const m3 = await readBack(12);
+		await ll.req({ op: "vkQueueSubmit", cmds: cmds() });
+		const m4 = await readBack(12);
+		check("command lists: inline and kept lists of one submit run in order; inline cmds still work",
+			every(m1, () => 10) && every(m2, () => 5) && every(m3, () => 20) && every(m4, () => 40) && !ll.closedByHost, `${m1[0]} ${m2[0]} ${m3[0]} ${m4[0]} | lost ${ll.lost}`);
+		const d0 = ll.conn.stats.dispatches;
+		ll.post({ op: "destroy", ids: [22] });
+		const gone = await submit([fill5, { id: 22 }]).then(() => "answered", (e) => `err ${e.message}`);
+		check("command lists: a destroyed list's id loses the device, nothing runs",
+			/no command list 22/.test(ll.lost) && gone.startsWith("err ") && ll.closedByHost === 1 && ll.conn.stats.dispatches === d0, `${gone} | lost ${ll.lost} | ${ll.conn.stats.dispatches - d0} dispatches`);
+		for (const [what, msg, why] of [
+			["an id in use (a buffer)", { lists: [{ id: 10, cmds: cmds() }] }, /list id 10 is not a new id/],
+			["cmds next to lists", { cmds: cmds(), lists: [{ id: 20, cmds: cmds() }] }, /both cmds and lists/],
+			["an id never sent", { lists: [{ id: 30 }] }, /no command list 30/],
+		]) {
+			const cb = fresh();
+			doubler(cb);
+			const got = await cb.req({ op: "vkQueueSubmit", ...msg }).then(() => "answered", (e) => `err ${e.message}`);
+			check(`command lists: ${what} loses the device, nothing runs`, why.test(cb.lost) && got.startsWith("err ") && cb.closedByHost === 1 && cb.conn.stats.dispatches === 0, `${got} | lost ${cb.lost}`);
+		}
+		// what a kept list saves, on a submit shaped like an LLM decode
+		// token's (1700 dispatches, each binding its pipeline and one of two
+		// sets): the host's parse and encode, inline and by id
+		const pc = fresh();
+		doubler(pc);
+		pc.post({ op: "vkCreateBuffer", id: 12, size: 256, usage: 0x20 });
+		pc.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 6, layout: 2 }] });
+		pc.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 6, dstBinding: 0, descriptorType: 7, bufferInfo: [{ buffer: 12, offset: 0, range: -1 }] }] });
+		const big = [];
+		for (let i = 0; i < 1700; i++)
+			big.push(
+				{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 4 },
+				{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 3, firstSet: 0, descriptorSets: [5 + (i & 1)], dynamicOffsets: [] },
+				{ c: "vkCmdDispatch", groupCountX: 1, groupCountY: 1, groupCountZ: 1 },
+			);
+		pc.chunky = false;
+		const run = async (msg) => {
+			const times = [];
+			for (let i = 0; i < 9; i++) {
+				const e0 = pc.conn.stats.encodeMs, p0 = pc.conn.stats.parseMs;
+				await pc.req({ op: "vkQueueSubmit", ...msg(i) });
+				times.push({ encode: pc.conn.stats.encodeMs - e0, parse: pc.conn.stats.parseMs - p0 });
+			}
+			return times.slice(1).sort((a, b) => a.encode + a.parse - b.encode - b.parse)[0];
+		};
+		const inline = await run(() => ({ cmds: big }));
+		const kept = await run((i) => ({ lists: [i ? { id: 40 } : { id: 40, cmds: big }] }));
+		const lperf = `1700 dispatches: parse ${inline.parse.toFixed(2)} ms inline, ${kept.parse.toFixed(2)} ms by id; encode ${inline.encode.toFixed(2)} ms, ${kept.encode.toFixed(2)} ms`;
+		// timers are coarse (0.1 ms in a page that is not cross-origin isolated): the numbers are the report, the check only that naming parses no more
+		check(`command lists perf: ${lperf}`, kept.parse <= inline.parse && pc.conn.stats.listsReused === 8 && !pc.closedByHost, `reused ${pc.conn.stats.listsReused} | lost ${pc.lost}`);
+		pc.conn.close();
 	}
 }
 
