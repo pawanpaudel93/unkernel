@@ -109,6 +109,10 @@ struct kw_physical_device {
 	/* the hello's submitRead: the most bytes a vkQueueSubmit's reply carries
 	 * back (vk/PROTOCOL.md, Amendments, "Reads at submit"; 0: an older host) */
 	uint64_t submit_read;
+	/* the hello's cmdLists: the host keeps a command buffer's commands, sent
+	 * once, for later submits to name (vk/PROTOCOL.md, Amendments, "Command
+	 * lists"; 0: an older host, every submit carries them) */
+	int cmd_lists;
 };
 struct kw_instance {
 	VK_LOADER_DATA loader;
@@ -266,6 +270,11 @@ struct kw_cmdbuf {
 	struct kw_cmdpool *pool;
 	struct kw_cmdbuf *next, *prev;
 	struct jb cmds; /* comma-separated command objects */
+	/* the id the host keeps this recording's commands under (0: not sent
+	 * as a list yet; vk/PROTOCOL.md, Amendments, "Command lists"), new for
+	 * each recording; destroyed when the recording ends */
+	uint32_t list;
+	int one_time; /* begun with ONE_TIME_SUBMIT: its commands go inline */
 	struct kw_written *written; /* buffers and ranges the GPU may write */
 	size_t nwritten, capwritten;
 	/* buffers and ranges the GPU may read: with `written`, what vkQueueSubmit

@@ -325,6 +325,10 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 		double sr = js_num(js_get(rep->json, "submitRead"), 0);
 		pd->submit_read = sr >= 4 ? (uint64_t)sr & ~3ull : 0;
 	}
+	/* the host keeps a reusable command buffer's commands, so a submit that
+	 * runs it again names it instead of sending them again (vk/PROTOCOL.md,
+	 * Amendments, "Command lists"); an older host gets them every time */
+	pd->cmd_lists = js_num(js_get(rep->json, "cmdLists"), 0) >= 1;
 	/* the host turns swapchain images into a page compositor's pictures (wsi.c, external buffers) */
 	pd->ext_token = (uint32_t)js_num(js_get(js_get(rep->json, "external"), "token"), 0);
 	uint32_t t2 = lim(L, "maxTextureDimension2D", 8192);
@@ -2946,8 +2950,49 @@ static API VkResult CALL kw_vkCreateCommandPool(VkDevice d, const VkCommandPoolC
 	return VK_SUCCESS;
 }
 
+/* the recording ends (a new begin, a reset, a free): the host forgets the
+ * list it kept of it, if a submit sent one (vk/PROTOCOL.md, Amendments,
+ * "Command lists"). The command buffer is not pending (Vulkan's rule), so
+ * every submit that names the list is on the link before this destroy. */
+static void cb_unlist(struct kw_cmdbuf *cb)
+{
+	if (cb->list)
+		destroy_id(cb->dev, cb->list);
+	cb->list = 0;
+}
+
+/* a pool's command buffers all at once: one destroy for their lists */
+static void pool_unlist(struct kw_cmdpool *p)
+{
+	uint32_t stack[64], *ids = stack;
+	size_t n = 0, cap = 64;
+	struct kw_device *d = NULL;
+	for (struct kw_cmdbuf *cb = p->bufs; cb; cb = cb->next) {
+		if (!cb->list)
+			continue;
+		if (n == cap) {
+			uint32_t *more = malloc(cap * 2 * sizeof *ids);
+			if (!more)
+				abort();
+			memcpy(more, ids, n * sizeof *ids);
+			if (ids != stack)
+				free(ids);
+			ids = more;
+			cap *= 2;
+		}
+		ids[n++] = cb->list;
+		cb->list = 0;
+		d = cb->dev;
+	}
+	if (d)
+		destroy_ids(d->link, ids, n);
+	if (ids != stack)
+		free(ids);
+}
+
 static void cb_reset(struct kw_cmdbuf *cb)
 {
+	cb_unlist(cb);
 	jb_reset(&cb->cmds);
 	cb->nwritten = 0;
 	cb->nreads = 0;
@@ -2979,6 +3024,7 @@ static void cb_free(struct kw_cmdbuf *cb)
 		p->bufs = cb->next;
 	if (cb->next)
 		cb->next->prev = cb->prev;
+	cb_unlist(cb);
 	jb_free(&cb->cmds);
 	free(cb->written);
 	free(cb->reads);
@@ -2991,6 +3037,7 @@ static API void CALL kw_vkDestroyCommandPool(VkDevice d, VkCommandPool ph, const
 	struct kw_cmdpool *p = HANDLE(struct kw_cmdpool, ph);
 	if (!p)
 		return;
+	pool_unlist(p);
 	while (p->bufs)
 		cb_free(p->bufs);
 	free(p);
@@ -3001,6 +3048,7 @@ static API void CALL kw_vkTrimCommandPool(VkDevice d, VkCommandPool p, VkCommand
 static API VkResult CALL kw_vkResetCommandPool(VkDevice d, VkCommandPool ph, VkCommandPoolResetFlags f)
 {
 	(void)d, (void)f;
+	pool_unlist(HANDLE(struct kw_cmdpool, ph));
 	for (struct kw_cmdbuf *cb = HANDLE(struct kw_cmdpool, ph)->bufs; cb; cb = cb->next)
 		cb_reset(cb);
 	return VK_SUCCESS;
@@ -3035,8 +3083,9 @@ static API void CALL kw_vkFreeCommandBuffers(VkDevice d, VkCommandPool p, uint32
 
 static API VkResult CALL kw_vkBeginCommandBuffer(VkCommandBuffer c, const VkCommandBufferBeginInfo *bi)
 {
-	(void)bi;
 	cb_reset(CB(c));
+	/* submitted once: not worth a list the host keeps */
+	CB(c)->one_time = bi && (bi->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 	return VK_SUCCESS;
 }
 static API VkResult CALL kw_vkEndCommandBuffer(VkCommandBuffer c)
@@ -3749,7 +3798,14 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 	kw_stats.flush_ns += kw_now() - t0;
 	t0 = kw_now();
 	struct jb j = {0};
-	JS(&j, "{\"op\":\"vkQueueSubmit\",\"cmds\":[");
+	/* a host that keeps command lists gets each reusable command buffer's
+	 * commands once per recording, under a new id, and its id alone at the
+	 * later submits (vk/PROTOCOL.md, Amendments, "Command lists") */
+	int lists = d->pd->cmd_lists;
+	if (lists)
+		JS(&j, "{\"op\":\"vkQueueSubmit\",\"lists\":[");
+	else
+		JS(&j, "{\"op\":\"vkQueueSubmit\",\"cmds\":[");
 	int any = 0;
 	int writes_mapped = 0; /* the GPU may write host-visible memory (the lists hold no device-only buffer) */
 	uint64_t seq = ++d->seq;
@@ -3758,7 +3814,22 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 		if (cb->cmds.n) {
 			if (any)
 				JS(&j, ",");
-			jb_put(&j, cb->cmds.p, cb->cmds.n);
+			if (!lists) {
+				jb_put(&j, cb->cmds.p, cb->cmds.n);
+			} else if (cb->list) { /* sent before: the host has it */
+				JU(&j, "{\"id\":", cb->list);
+				JS(&j, "}");
+			} else {
+				if (cb->one_time) {
+					JS(&j, "{\"cmds\":[");
+				} else {
+					cb->list = link_id(d->link);
+					JU(&j, "{\"id\":", cb->list);
+					JS(&j, ",\"cmds\":[");
+				}
+				jb_put(&j, cb->cmds.p, cb->cmds.n);
+				JS(&j, "]}");
+			}
 			any = 1;
 		}
 		for (size_t w = 0; w < cb->nwritten; w++) {
