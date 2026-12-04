@@ -1357,7 +1357,13 @@ class Exec {
  * Replay a submit; resolves when the GPU has finished it. A command that
  * cannot be encoded throws VkDeviceLost naming it (the submit is dropped).
  */
-export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
+/** Copies recorded after a submit's commands, in its encoder: bytes the reply carries (vk/PROTOCOL.md, Amendments, "Reads at submit"). */
+export interface SubmitReads {
+	stage: any;
+	copies: { buf: any; offset: number; size: number; at: number }[];
+}
+
+export function runSubmit(c: Conn, cmds: any[], reads?: SubmitReads): Promise<void> {
 	if (!Array.isArray(cmds)) throw new VkDeviceLost("cmds is not an array");
 	const t0 = performance.now();
 	const ex = new Exec(c, cmds);
@@ -1389,6 +1395,8 @@ export function runSubmit(c: Conn, cmds: any[]): Promise<void> {
 	}
 	try {
 		if (ex.pass) ex.endPass();
+		// after everything the commands did (scratch copies written back included)
+		if (reads) for (const r of reads.copies) ex.enc.copyBufferToBuffer(r.buf, r.offset, reads.stage, r.at, r.size);
 	} catch (e) {
 		throw abandon("the end of the command list", e);
 	}

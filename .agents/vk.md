@@ -147,11 +147,13 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   the translator on `test/vk/guest/double.comp` (skipped without
   `kwvk-naga.wasm`).
 - `node test/vk/host/check.mjs`: the host renderer alone in headless Chrome
-  with a fake client (153 cases, the failures that must reach the guest
+  with a fake client (158 cases, the failures that must reach the guest
   included: refused and unusable pipelines, lost devices; a pipeline made
   with its read-only buffers kept and dispatched with them in a buffer it
   also writes; a 512-wide shared-memory reduction on 256 invocations;
   the hello's subgroup size and subgroup builtins that follow it;
+  reads at submit: each reply the ranges after its own submit, in request
+  order, a bad range or a refused submit a lost device;
   timestamps over
   several submits under a conversion that changes per resolve, and a
   sample that reads 0, never going backwards; descriptor copies

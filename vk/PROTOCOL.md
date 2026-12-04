@@ -67,6 +67,7 @@ processes requests strictly in order.
  "formats":{ "<VkFormat number>": caps, ... },
  "subgroupSize":S,
  "texelBuffers":{"formats":{ "<VkFormat number>": bits, ... },"maxElements":N},   (Amendments, "Texel buffers")
+ "submitRead":N,   (Amendments, "Reads at submit")
  "external":{"token":T}}   (only where the host offers external present: Amendments, "External present")
 ```
 `subgroupSize`: the subgroup size the ICD reports, which the host
@@ -141,7 +142,8 @@ command's fields are the Vulkan parameter names (no `commandBuffer`);
 `vkCmdBeginRenderPass` flattens `renderPassBegin`; byte data
 (`vkCmdPushConstants.values`, `vkCmdUpdateBuffer.data`) is an array of
 byte values. With `r` the host replies `{"r":N}` once the GPU has finished
-this submission (`queue.onSubmittedWorkDone()`): the ICD sends `r` when
+this submission (`queue.onSubmittedWorkDone()`; with binary when the
+submit has `read`: Amendments, "Reads at submit"): the ICD sends `r` when
 the submit has a fence and signals it at the reply (or at the submit, when
 its commands write no host-visible memory: Amendments, "Fences at
 submit"). `{"op":"sync","r":N}`
@@ -1060,3 +1062,27 @@ sides can (Amendments, "External present").
     not decorated NonWritable), GPU-written there for readback. The same
     scan recognizes plain storage buffers that the module never writes,
     so they are not read back after a fence wait.
+- Reads at submit (2026-12-04, host; amends "Device memory tracking",
+  "Fences at submit" and "ICD (2026-11-24): readBuffer is sent per
+  GPU-written range", where what a submit wrote to mapped memory came
+  back only by readBuffer after the wait: a second copy and GPU
+  completion wait on the host and a second round trip, 2.4-2.7 ms per
+  token of an LLM decode through OpenVINO's Vulkan plugin, whose logits
+  buffer, 785 KiB, is the one buffer written to mapped memory):
+  - Hello: the reply carries `"submitRead":N`, the most bytes one
+    submit's reply carries back (the host's 64 MiB or its maxBufferSize,
+    the smaller). An older ICD sends no `read`, which the host answers as
+    before.
+  - `{"op":"vkQueueSubmit","cmds":[...],"read":[{"buffer":id,"offset":o,"size":s},...],"r":N}`:
+    offsets and sizes multiples of 4, sizes above 0, each range inside
+    the buffer's Vulkan size rounded up to 4, at most N bytes in all. The
+    host checks the list before it encodes anything (a bad one loses the
+    device; nothing of the submit runs), copies each range, after the
+    submit's last command and in its own command encoder, into one
+    staging buffer, and replies `{"r":N}` with the bytes as binary, the
+    ranges packed in request order, once the work is done, its
+    validation is known (a submit WebGPU refuses loses the device first:
+    no bytes go out) and the staging buffer is mapped. The bytes are the
+    ranges as this submit left them, whatever later submits do. A submit
+    without `read` (or with an empty one) is answered as before, without
+    binary.

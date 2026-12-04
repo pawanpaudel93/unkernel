@@ -19,7 +19,7 @@
 // for WGSL compilation and pipeline validation (pipelineCheck).
 
 import { formatTable, formatCaps, CAP_FILTER, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
-import { runSubmit, resolveQueries } from "./vk-exec.ts";
+import { runSubmit, resolveQueries, type SubmitReads } from "./vk-exec.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
 // module does not depend on the wasm loader.
@@ -191,6 +191,8 @@ const NO_FLIP_ENGINES = new Set(["wgpu-hal"]);
 /** Limits on what one guest stream may make the host hold (the guest is untrusted). */
 export const VK_MAX_FRAME = 1 << 28;
 export const VK_MAX_OBJECTS = 1 << 20;
+/** The most bytes a vkQueueSubmit's reply carries back (the hello's submitRead; vk/PROTOCOL.md, Amendments, "Reads at submit"). */
+export const VK_SUBMIT_READ_MAX = 1 << 26;
 /** Frames above this get a buffer of their own while they arrive. */
 const BIG_FRAME = 1 << 20;
 
@@ -1617,6 +1619,37 @@ function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 
 const SAMPLER_FILTER = ["nearest", "linear"];
 
+/**
+ * A vkQueueSubmit's `read` (vk/PROTOCOL.md, Amendments, "Reads at submit"):
+ * buffer ranges copied after its commands into one staging buffer, packed in
+ * request order, whose bytes the reply carries. Offsets and sizes are
+ * multiples of 4 within the buffer's Vulkan size in words, at most the
+ * hello's submitRead in all. A bad list loses the device (nothing runs).
+ */
+function submitReads(c: Conn, read: any): { copies: SubmitReads["copies"]; total: number } | undefined {
+	if (read === undefined || (Array.isArray(read) && !read.length)) return undefined;
+	if (!Array.isArray(read)) throw new VkDeviceLost("read is not an array");
+	const max = Math.min(VK_SUBMIT_READ_MAX, c.dev.limits.maxBufferSize);
+	const copies: SubmitReads["copies"] = [];
+	let total = 0;
+	for (const r of read) {
+		const offset = r?.offset, size = r?.size;
+		let b: any;
+		try {
+			b = c.get(r?.buffer, "buffer");
+		} catch (e) {
+			throw new VkDeviceLost(`read: ${(e as Error).message}`);
+		}
+		const room = Math.min(alignUp(b.size, 4), b.buf.size);
+		if (!Number.isInteger(offset) || !Number.isInteger(size) || offset < 0 || size <= 0 || offset % 4 || size % 4 || offset + size > room)
+			throw new VkDeviceLost(`read: range ${offset}+${size} of buffer ${r.buffer} is not 4-aligned within its ${room} bytes`);
+		if (total + size > max) throw new VkDeviceLost(`read: over ${max} bytes`);
+		copies.push({ buf: b.buf, offset, size, at: total });
+		total += size;
+	}
+	return { copies, total };
+}
+
 type Handler = (c: Conn, msg: any, bin: Uint8Array) => Reply | Deferred | undefined | Promise<Reply | Deferred | undefined>;
 
 const handlers: Record<string, Handler> = {
@@ -1653,6 +1686,8 @@ const handlers: Record<string, Handler> = {
 				// texel buffer view formats and limits (vk/PROTOCOL.md, Amendments, "Texel buffers")
 				texelBuffers: texelTable(dev.limits.maxStorageBufferBindingSize),
 				subgroupSize: c.subgroupSize,
+				// a submit's reply carries what it wrote to mapped memory (vk/PROTOCOL.md, Amendments, "Reads at submit")
+				submitRead: Math.min(VK_SUBMIT_READ_MAX, dev.limits.maxBufferSize),
 				...(c.token ? { external: { token: c.token } } : {}),
 			},
 		};
@@ -2138,13 +2173,24 @@ const handlers: Record<string, Handler> = {
 
 	vkQueueSubmit(c, msg) {
 		c.stats.submits++;
+		// the ranges the reply carries, checked before anything runs
+		const reads = submitReads(c, msg.read);
 		// a command the host cannot encode throws VkDeviceLost (nothing of the
 		// submit runs); a WebGPU validation error drops the whole submit: both
 		// lose the device rather than leave the guest with missing results
 		c.dev.pushErrorScope("validation");
 		let done: Promise<void>;
+		let stage: any;
 		try {
-			done = runSubmit(c, msg.cmds || []);
+			if (reads) {
+				stage = c.dev.createBuffer({ size: Math.max(4, reads.total), usage: BU.MAP_READ | BU.COPY_DST, label: "kwvk submit read" });
+				done = runSubmit(c, msg.cmds || [], { stage, copies: reads.copies });
+			} else {
+				done = runSubmit(c, msg.cmds || []);
+			}
+		} catch (e) {
+			stage?.destroy();
+			throw e;
 		} finally {
 			const scope = c.dev.popErrorScope();
 			c.checked = scope.then(
@@ -2158,7 +2204,29 @@ const handlers: Record<string, Handler> = {
 			);
 		}
 		const check = c.checked;
-		return { defer: Promise.all([done, check]).then(() => undefined) };
+		if (!stage) return { defer: Promise.all([done, check]).then(() => undefined) };
+		// the bytes in request order, once the work is done and its validation
+		// known (a failed submit loses the device first: no stale bytes go out)
+		const total = reads!.total;
+		return {
+			defer: Promise.all([done, check, stage.mapAsync(MAP_READ)]).then(
+				() => {
+					const out = new Uint8Array(stage.getMappedRange(0, Math.max(4, total))).subarray(0, total);
+					c.stats.bytesRead += total;
+					return {
+						bin: out,
+						after: () => {
+							stage.unmap();
+							stage.destroy();
+						},
+					};
+				},
+				(e) => {
+					stage.destroy();
+					throw e;
+				},
+			),
+		};
 	},
 
 	present(c, msg) {
