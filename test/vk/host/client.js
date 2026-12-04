@@ -1863,6 +1863,25 @@ async function hostCases(device, adapter) {
 				one > 100 && one < 2000 && freed === 0 && /would take over 2000 bytes/.test(cb.lost) && over.startsWith("err ") && cb.conn.stats.dispatches === d1,
 				`${one} then ${freed} bytes | ${over} | lost ${cb.lost}`);
 		}
+		// a kept list of one command next to an inline list of many: the kept
+		// one is charged the whole frame, so many inline commands cannot hide it
+		{
+			const cb = fresh();
+			doubler(cb);
+			const tiny = [];
+			for (let i = 0; i < 100; i++) tiny.push(...cmds());
+			const one = [{ c: "vkCmdFillBuffer", dstBuffer: 10, dstOffset: 0, size: 256, data: 9 }];
+			cb.conn.listBytesMax = 1 << 20;
+			await cb.req({ op: "vkQueueSubmit", lists: [{ cmds: tiny }, { id: 20, cmds: one }] });
+			const charged = cb.conn.listBytes;
+			const frame = JSON.stringify({ op: "vkQueueSubmit", lists: [{ cmds: tiny }, { id: 21, cmds: one }], r: 99 }).length;
+			cb.conn.listBytesMax = charged + 100;
+			const d1 = cb.conn.stats.dispatches;
+			const over = await cb.req({ op: "vkQueueSubmit", lists: [{ cmds: tiny }, { id: 21, cmds: one }] }).then(() => "answered", (e) => `err ${e.message}`);
+			check("command lists: a kept list next to inline commands is charged the whole frame; past the limit the device is lost",
+				charged >= frame - 16 && /would take over/.test(cb.lost) && over.startsWith("err ") && cb.conn.stats.dispatches === d1,
+				`charged ${charged} of a ${frame}-byte frame | ${over} | lost ${cb.lost}`);
+		}
 		// what a kept list saves, on a submit shaped like an LLM decode
 		// token's (1700 dispatches, each binding its pipeline and one of two
 		// sets): the host's parse and encode, inline and by id
