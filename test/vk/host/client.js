@@ -1718,6 +1718,54 @@ async function hostCases(device, adapter) {
 		check("read-only storage binding at offset 4480 in a dispatch", o.every((v, i) => v === init[1120 + i]) && !cl.closedByHost, `${o[0]} ${o[63]} | lost ${cl.lost}`);
 		cl.conn.close();
 	}
+	// Reads at submit (vk/PROTOCOL.md, Amendments): the hello offers
+	// submitRead; a submit's reply carries the ranges its `read` names as they
+	// are after its commands (two submits in flight: each its own), packed in
+	// request order; a bad range, or a submit WebGPU refuses, loses the device
+	// and no bytes come
+	{
+		const doubler = (cl) => {
+			cl.post({ op: "vkCreateShaderModule", id: 1 }, fake("double.comp"));
+			cl.post({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: [{ binding: 0, descriptorType: 7, descriptorCount: 1, stageFlags: 0x20 }] });
+			cl.post({ op: "vkCreatePipelineLayout", id: 3, setLayouts: [2], pushConstantRanges: [] });
+			cl.post({ op: "vkCreateComputePipelines", id: 4, layout: 3, stage: { stage: 0x20, module: 1, pName: "main", pSpecializationInfo: { mapEntries: [{ constantID: 0, offset: 0, size: 4 }], data: [2, 0, 0, 0] } } });
+			cl.post({ op: "vkAllocateDescriptorSets", sets: [{ id: 5, layout: 2 }] });
+			cl.post({ op: "vkCreateBuffer", id: 10, size: 256, usage: 0x20 });
+			cl.post({ op: "vkCreateBuffer", id: 11, size: 10, usage: 0x20 });
+			cl.post({ op: "writeBuffer", buffer: 10, offset: 0 }, u8(new Uint32Array(64).map((_, i) => i + 1)));
+			cl.post({ op: "writeBuffer", buffer: 11, offset: 0 }, u8(new Uint32Array(3).map((_, i) => 100 + i)));
+			cl.post({ op: "vkUpdateDescriptorSets", descriptorWrites: [{ dstSet: 5, dstBinding: 0, descriptorType: 7, bufferInfo: [{ buffer: 10, offset: 0, range: -1 }] }] });
+		};
+		const cmds = (groups = 1) => [
+			{ c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 4 },
+			{ c: "vkCmdBindDescriptorSets", pipelineBindPoint: 1, layout: 3, firstSet: 0, descriptorSets: [5], dynamicOffsets: [] },
+			{ c: "vkCmdDispatch", groupCountX: groups, groupCountY: 1, groupCountZ: 1 },
+		];
+		const read = [{ buffer: 10, offset: 16, size: 32 }, { buffer: 11, offset: 4, size: 8 }, { buffer: 10, offset: 0, size: 4 }];
+		const want = (m) => [...[4, 5, 6, 7, 8, 9, 10, 11].map((i) => (i + 1) * m), 101, 102, m].join();
+		const cl = fresh();
+		const hh = (await cl.req({ op: "hello", version: 1 })).json;
+		doubler(cl);
+		// both sent before either reply: each reply is its own submit's data
+		const [a, b] = await Promise.all([cl.req({ op: "vkQueueSubmit", cmds: cmds(), read }), cl.req({ op: "vkQueueSubmit", cmds: cmds(), read })]);
+		const wa = words(a.bin).join(), wb = words(b.bin).join();
+		const plain = await cl.req({ op: "vkQueueSubmit", cmds: cmds() });
+		check("reads at submit: the hello's submitRead, each reply the ranges after its own submit, in request order",
+			hh.submitRead >= 1 << 20 && hh.submitRead <= h.limits.maxBufferSize && a.bin.length === 44 && wa === want(2) && wb === want(4) && plain.bin.length === 0 && !cl.closedByHost,
+			`submitRead ${hh.submitRead}; ${a.bin.length} bytes: ${wa} | ${wb} | lost ${cl.lost}`);
+		for (const [what, bad] of [["an unaligned range", [{ buffer: 10, offset: 2, size: 4 }]], ["a range past the Vulkan size in words", [{ buffer: 11, offset: 8, size: 8 }]], ["an unknown buffer", [{ buffer: 99, offset: 0, size: 4 }]]]) {
+			const cb = fresh();
+			doubler(cb);
+			const got = await cb.req({ op: "vkQueueSubmit", cmds: cmds(), read: bad }).then((r) => `answered, ${r.bin.length} bytes`, (e) => `err ${e.message}`);
+			// the buffers cannot be read after the loss (closing destroys them): no dispatch encoded is what shows nothing ran
+			check(`reads at submit: ${what} loses the device, nothing runs`, /read: /.test(cb.lost) && got.startsWith("err ") && cb.closedByHost === 1 && cb.conn.stats.dispatches === 0, `${got} | lost ${cb.lost} | ${cb.conn.stats.dispatches} dispatches`);
+		}
+		const cr = fresh();
+		doubler(cr);
+		const refused = await cr.req({ op: "vkQueueSubmit", cmds: cmds(1 << 20), read }).then((r) => `answered, ${r.bin.length} bytes`, (e) => `err ${e.message}`);
+		check("reads at submit: a submit WebGPU refuses loses the device, no bytes come", /vkQueueSubmit/.test(cr.lost) && refused.startsWith("err ") && cr.closedByHost === 1, `${refused} | lost ${cr.lost}`);
+		for (const c2 of [cl, cr]) c2.conn.close();
+	}
 }
 
 let perf = "";
