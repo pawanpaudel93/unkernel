@@ -36,13 +36,22 @@ live migration, unless the host keeps it: the notifier asks the host
 about each established connection (wasm_driver_vsock_keep()). Listening
 sockets stay, so new connections work.
 
-On SMP its work items run on CPU 0, where the host's imports answer, and
-another CPU's packets wait in the tx queue.
+On SMP its work runs on CPU 0, where the host's imports answer, and
+another CPU's packets wait in the tx queue for tx work, which has a
+kthread worker of its own on CPU 0 at the lowest real-time priority
+(sched_set_fifo_low()). As a work item it waited for the task running on
+CPU 0 to use up its slice: the kernel has no preemption, and EEVDF keeps
+a task running for its slice (RUN_TO_PARITY; 0.7 ms x (1 + ilog2(4)) =
+2.1 ms on 4 CPUs), so with a process busy on CPU 0 every packet sent from
+another CPU waited about 2 ms. TX work only hands queued packets to the
+host and stops at the first one the host refuses, so it holds CPU 0
+briefly. RX work, which takes up to 64 packets into sockets at a time,
+stays on system_percpu_wq.
 ---
  net/vmw_vsock/Kconfig   |  13 ++
  net/vmw_vsock/Makefile  |   1 +
- net/vmw_vsock/kwvsock.c | 359 ++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 373 insertions(+)
+ net/vmw_vsock/kwvsock.c | 381 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 395 insertions(+)
  create mode 100644 net/vmw_vsock/kwvsock.c
 
 diff --git a/net/vmw_vsock/Kconfig b/net/vmw_vsock/Kconfig
@@ -83,7 +92,7 @@ diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
 new file mode 100644
 --- /dev/null
 +++ b/net/vmw_vsock/kwvsock.c
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,381 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwvsock: an AF_VSOCK transport to the JavaScript host (unkernel).
@@ -132,9 +141,11 @@ new file mode 100644
 +
 +#include <linux/init.h>
 +#include <linux/interrupt.h>
++#include <linux/kthread.h>
 +#include <linux/kw_park.h>
 +#include <linux/module.h>
 +#include <linux/notifier.h>
++#include <linux/sched.h>
 +#include <linux/skbuff.h>
 +#include <linux/slab.h>
 +#include <linux/virtio_vsock.h>
@@ -183,7 +194,8 @@ new file mode 100644
 +
 +struct kwvsock {
 +	struct sk_buff_head tx_queue;	/* packets the host has not taken yet */
-+	struct work_struct tx_work;
++	struct kthread_worker *tx_worker;	/* CPU 0, SCHED_FIFO (kwvsock_init()) */
++	struct kthread_work tx_work;
 +	struct delayed_work rx_work;
 +	void *tx_bounce;		/* a nonlinear packet's payload, made linear */
 +	unsigned long rx_dropped;	/* malformed packets from the host */
@@ -192,8 +204,8 @@ new file mode 100644
 +static struct kwvsock kwvsock;
 +
 +/*
-+ * SMP: the host's imports answer on CPU 0 alone, so the work items run
-+ * there, and another CPU's packets wait in tx_queue for tx_work.
++ * SMP: the host's imports answer on CPU 0 alone, so the work runs there,
++ * and another CPU's packets wait in tx_queue for tx_work.
 + */
 +#ifdef CONFIG_SMP
 +#define KWVSOCK_CPU	0
@@ -225,7 +237,7 @@ new file mode 100644
 +	return true;
 +}
 +
-+static void kwvsock_tx_work(struct work_struct *work)
++static void kwvsock_tx_work(struct kthread_work *work)
 +{
 +	struct sk_buff *skb;
 +
@@ -250,7 +262,7 @@ new file mode 100644
 +#ifdef CONFIG_SMP
 +	if (smp_processor_id()) {
 +		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
-+		queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 +		return len;
 +	}
 +#endif
@@ -374,7 +386,7 @@ new file mode 100644
 +{
 +	mod_delayed_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.rx_work, 0);
 +	if (!skb_queue_empty_lockless(&kwvsock.tx_queue))
-+		queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 +	return IRQ_HANDLED;
 +}
 +
@@ -418,15 +430,32 @@ new file mode 100644
 +	}
 +
 +	skb_queue_head_init(&kwvsock.tx_queue);
-+	INIT_WORK(&kwvsock.tx_work, kwvsock_tx_work);
++	kthread_init_work(&kwvsock.tx_work, kwvsock_tx_work);
 +	INIT_DELAYED_WORK(&kwvsock.rx_work, kwvsock_rx_work);
 +	kwvsock.tx_bounce = kvmalloc(VIRTIO_VSOCK_MAX_PKT_BUF_SIZE, GFP_KERNEL);
 +	if (!kwvsock.tx_bounce)
 +		return -ENOMEM;
 +
++	/*
++	 * Another CPU's packets wait for tx work on CPU 0. As a work item it
++	 * waited for the task running there to use up its slice (the kernel
++	 * has no preemption, and EEVDF lets a task run its slice out: 2.1 ms
++	 * on 4 CPUs), so it has a thread of its own at the lowest real-time
++	 * priority, which runs before any normal task. It only hands queued
++	 * packets to the host and stops at the first one refused, so it holds
++	 * CPU 0 briefly; rx work, which takes up to KWVSOCK_RX_BATCH packets
++	 * into sockets, stays a normal work item.
++	 */
++	kwvsock.tx_worker = kthread_run_worker_on_cpu(0, 0, "kwvsock-tx/%u");
++	if (IS_ERR(kwvsock.tx_worker)) {
++		err = PTR_ERR(kwvsock.tx_worker);
++		goto err_free;
++	}
++	sched_set_fifo_low(kwvsock.tx_worker->task);
++
 +	err = request_irq(WASM_IRQ_VSOCK, kwvsock_irq, 0, "kwvsock", &kwvsock);
 +	if (err)
-+		goto err_free;
++		goto err_worker;
 +	err = vsock_core_register(&kwvsock_transport.transport, VSOCK_TRANSPORT_F_G2H);
 +	if (err)
 +		goto err_irq;
@@ -438,6 +467,8 @@ new file mode 100644
 +
 +err_irq:
 +	free_irq(WASM_IRQ_VSOCK, &kwvsock);
++err_worker:
++	kthread_destroy_worker(kwvsock.tx_worker);
 +err_free:
 +	kvfree(kwvsock.tx_bounce);
 +	return err;
