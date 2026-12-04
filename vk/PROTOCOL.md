@@ -22,7 +22,10 @@ a line under Amendments (bottom) so the other side sees it.
 
 `KWVK_LINK` in the ICD's environment: `vsock:CID:PORT` (default
 `vsock:2:1018`), `tcp:HOST:PORT` or `unix:PATH` (the last two for native
-tests through `test/vk/relay.mjs`).
+tests through `test/vk/relay.mjs`). On vsock the ICD asks for a 4 MiB
+receive window (`SO_VM_SOCKETS_BUFFER_SIZE`, Linux's default is 256 KiB)
+so that a large reply, such as a submit's reads, arrives whole instead of
+waiting on the guest's credit updates; the host needs no change.
 
 ## Framing (both directions, little endian)
 
