@@ -1863,6 +1863,23 @@ async function hostCases(device, adapter) {
 				one > 100 && one < 2000 && freed === 0 && /would take over 2000 bytes/.test(cb.lost) && over.startsWith("err ") && cb.conn.stats.dispatches === d1,
 				`${one} then ${freed} bytes | ${over} | lost ${cb.lost}`);
 		}
+		// what one submit runs again is limited (replayBytesMax, lowered here to
+		// three runs of the list): three runs are answered, a fourth in one
+		// submit loses the device before anything of that submit runs
+		{
+			const cb = fresh();
+			doubler(cb);
+			await cb.req({ op: "vkQueueSubmit", lists: [{ id: 40, cmds: cmds() }] });
+			const one = cb.conn.objs.get(40)?.bytes ?? 0;
+			cb.conn.replayBytesMax = one * 3;
+			const d1 = cb.conn.stats.dispatches;
+			const three = await cb.req({ op: "vkQueueSubmit", lists: [{ id: 40 }, { id: 40 }, { id: 40 }] }).then(() => "answered", (e) => `err ${e.message}`);
+			const d2 = cb.conn.stats.dispatches;
+			const four = await cb.req({ op: "vkQueueSubmit", lists: [{ id: 40 }, { id: 40 }, { id: 40 }, { id: 40 }] }).then(() => "answered", (e) => `err ${e.message}`);
+			check("command lists: one submit runs kept lists of at most replayBytesMax bytes, past it the device is lost and nothing runs",
+				one > 100 && three === "answered" && d2 > d1 && /would run kept lists of over/.test(cb.lost) && four.startsWith("err ") && cb.conn.stats.dispatches === d2,
+				`${one} bytes a run | ${three} (+${d2 - d1} dispatches) | ${four} | lost ${cb.lost}`);
+		}
 		// a kept list of one command next to an inline list of many: the kept
 		// one is charged the whole frame, so many inline commands cannot hide it
 		{

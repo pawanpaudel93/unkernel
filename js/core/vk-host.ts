@@ -563,6 +563,8 @@ export class Conn implements VkConnection {
 	/** JSON bytes of the command lists this connection keeps, and the most it may (vk/PROTOCOL.md, Amendments, "Command lists") */
 	listBytes = 0;
 	listBytesMax = VK_MAX_LIST_BYTES;
+	/** the most kept-list JSON bytes one submit may run again (vk/PROTOCOL.md, Amendments, "Command lists"): what one frame could carry inline */
+	replayBytesMax = VK_MAX_FRAME;
 	/** a timestamp read earlier than the one before it was raised (logged once) */
 	tsRaised = false;
 
@@ -1689,6 +1691,10 @@ function submitCmds(c: Conn, msg: any): any[] {
 	let total = 0;
 	for (const l of lists) if (l?.id !== undefined && Array.isArray(l.cmds)) total += l.cmds.length;
 	let reused = 0;
+	// a few bytes of `{"id":N}` run a whole kept list: what one submit runs again
+	// is limited to what one frame could carry inline, so naming a list many
+	// times cannot make the page build more commands than a resent frame would
+	let replayed = 0;
 	for (const l of lists) {
 		const id = l?.id;
 		let cmds = l?.cmds;
@@ -1709,6 +1715,8 @@ function submitCmds(c: Conn, msg: any): any[] {
 		} else {
 			const o = c.objs.get(id);
 			if (o?.t !== "cmdList") throw new VkDeviceLost(`no command list ${id}${o ? ` (object ${id} is a ${o.t})` : " (never sent, or destroyed)"}`);
+			replayed += o.bytes;
+			if (replayed > c.replayBytesMax) throw new VkDeviceLost(`list ${id}: the submit would run kept lists of over ${c.replayBytesMax} bytes (${replayed}), more than a frame could carry`);
 			cmds = o.cmds;
 			reused++;
 		}
