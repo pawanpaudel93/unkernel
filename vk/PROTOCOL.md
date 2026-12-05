@@ -1147,7 +1147,12 @@ sides can (Amendments, "External present").
     command counts; a list past that loses the
     device (inline commands are freed after their submit, kept ones only
     when destroyed: a guest that never destroys them would grow the page's
-    heap without end).
+    heap without end). One submit
+    runs kept lists of at most 256 MiB in all (each run of a list counts
+    the bytes it was charged), what one frame could carry inline: past
+    that the device is lost before anything of the submit runs, so naming
+    a small list many times cannot make the host build more commands than
+    a resent frame would.
   - ICD: a command buffer not begun with ONE_TIME_SUBMIT gets a new id
     (from the connection's id counter: ids are never reused) at the first
     submit of each recording, which carries its commands; later submits
