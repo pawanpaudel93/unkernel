@@ -57,10 +57,58 @@ The host side: js.md, CPU threads.
   word, and a secondary's host checks that it reads 2 before it
   instantiates.
 - Per-CPU memory is percpu-km (mm/Kconfig allows `NEED_PER_CPU_KM` on SMP
-  with `VMALLOC_FLAT`) with the generic `setup_per_cpu_areas()`. Spinlocks
-  are asm-generic's ticket locks with the wait out of line, taken out of
-  turn by default (Waiting for another CPU); rwlocks are queued
-  (`ARCH_USE_QUEUED_RWLOCKS`); RCU is TREE_RCU.
+  with `VMALLOC_FLAT`) with the generic `setup_per_cpu_areas()`. A chunk
+  is one block of CPUs x unit pages. `pcpu_alloc()` first makes it with
+  GFP_NOIO under `pcpu_alloc_mutex`, which cannot compact, so once the
+  page cache fills memory no free block of that order may be left. When
+  that fails and the caller allows IO and FS, the block is taken outside
+  the mutex with `alloc_contig_pages()`, which isolates an aligned range,
+  drops its clean page cache and migrates the rest; such a chunk is freed
+  with `free_contig_range()`, and the patch selects MEMORY_ISOLATION for
+  it. The allocating task may hold a locked folio in that range (one it
+  added for readahead), so the range is taken as direct compaction runs,
+  with PF_MEMALLOC (`memalloc_noreclaim_save()`): migration skips a
+  locked folio instead of waiting for it, the range fails and the next one
+  is tried, and the new pages come from free memory or the reserves
+  without reclaim (at most the chunk's size); the spare's work item
+  (below) holds no lock and still waits. If the range fails too, the chunks are searched once more before the
+  allocation fails. A work item keeps one spare chunk made ahead: it runs
+  at boot and when an allocation takes the last free chunk, and tries the
+  free lists before a range (mm/percpu-km.c). Range isolation checks whole
+  pageblocks, so `kw_smp.config` makes them small (config.md). Measured
+  2026-12-04/05 on main b5d1726 (3 runs per CPU count and load; up to
+  1500 pods, each a memory cgroup holding a process in its own mount and
+  network namespace,
+  made while a loop rereads more than RAM from the files of a vfat disk or
+  from the raw disk): with only the GFP_NOIO attempt the runs made 1149,
+  1250-1499 and 1500 pods (files) and 991, 1500 and 1500 (raw disk) at 4
+  CPUs, 119-684 and 715-1007 at 8, and 3-17 and 249-399 at 16; with the
+  range path and the spare, 4 and 8 CPUs make 1500 pods in every run, and
+  16 CPUs make 1500 with files. Two limits remain, both seen only at 16
+  CPUs. The chunk's metadata is one 128 KiB `__vmalloc()` at every CPU
+  count, physically contiguous with VMALLOC_FLAT, and can fail under the
+  same load (seen at 1277 and 1436 pods with files). And Linux allocates a
+  block device's page cache unmovable (`GFP_USER`, block/bdev.c), so under
+  the raw-disk reread most pageblocks turn Unmovable, slab and page tables
+  reach every range, and `alloc_contig_pages()` fails (1426-1472 pods, 5
+  of 5 runs). The slowest pod took 40-80 ms (30-60 ms without). The spare
+  chunk costs 256 KiB, 512 KiB and 1 MiB at 4, 8 and 16 CPUs. At 2 CPUs,
+  where a chunk (128 KiB) is smaller than a pageblock, one run per page
+  cache made 1500 pods.
+  On main 7b3d700 (2026-12-07: Linux 7.3.8, and the other CPUs brought
+  up after boot), with the same load and 3 runs each, main itself made
+  3 to 32 pods with files and 293 to 1022 on the raw disk at 8 and 16
+  CPUs. With this code the raw disk made 1500 in every run at 4, 8 and 16
+  CPUs. With files, every run whose reader kept reading stopped on the
+  chunk's metadata: 1206 pods at 4 CPUs, 1435, 1060 and 1061 at 8, and
+  133 at 16. In the other four (two at 4 CPUs, two at 16) the reader hung
+  in state D, so the page cache was no longer under load, and they made
+  1500. A bisect points to bringing the CPUs up after boot: with
+  `kw.smp=boot` 8 CPUs make 1500 in 3 of 3 runs and 16 CPUs 1500, 1392
+  and 1500, and no reader hangs.
+- Spinlocks are asm-generic's ticket locks with the wait out of line,
+  taken out of turn by default (Waiting for another CPU); rwlocks are
+  queued (`ARCH_USE_QUEUED_RWLOCKS`); RCU is TREE_RCU.
 - Parking and snapshots work (a rendezvous of every CPU in the idle loop,
   led by CPU 0; a restore starts every CPU's idle task again and needs the
   snapshot's CPU count: parking.md, SMP).

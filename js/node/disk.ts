@@ -198,11 +198,12 @@ export async function openDisk(spec: string, { snapshot = false, readOnly = fals
  * the read-only disk createKernel({ distro }) takes, for a caller that
  * needs the disk before booting (snapshotDiskMismatch(); the distro is the
  * snapshot's first disk). createKernel({ distro: path }) opens it the same way.
+ * `sha256` (the image's, hex) is the stamp a snapshot records (distro.ts).
  */
-export async function openDistroDisk(src: string, { prefetch, ignoreValidator, log }: { prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void } = {}): Promise<DistroDisk> {
+export async function openDistroDisk(src: string, { prefetch, ignoreValidator, log, sha256 }: { prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, ignoreValidator, log })) : new FileDisk(src, { readOnly: true });
 	try {
-		return await DistroDisk.open(dev, { name: src, log });
+		return await DistroDisk.open(dev, { name: src, log, sha256 });
 	} catch (e) {
 		if (dev instanceof FileDisk) dev.close();
 		throw e;

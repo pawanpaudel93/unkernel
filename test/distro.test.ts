@@ -13,7 +13,8 @@
 // the tests run does not matter, and checked byte for byte at the end.
 import test, { after, describe } from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -130,6 +131,37 @@ for (const name of ["alpine", "debian"]) {
 			const vm2 = await boot(t, { distro: img!.file, disks: [{ kind: "file", path: data }] });
 			assert.equal(await sh(vm2, "cat ~/persist"), token);
 			assert.equal(await sh(vm2, `cat /data/distros/${name}/upper${HOME}/persist`), token);
+			await poweroff(vm2);
+		});
+
+		test("the console's shell history survives a reboot (written as each command runs, not at the shell's exit)", async (t) => {
+			const data = await dataDisk(`${name}-history`);
+			const hist = `${HOME}/${name === "alpine" ? ".ash_history" : ".bash_history"}`;
+			const tok = Math.random().toString(36).slice(2, 10);
+			const cmd = `echo kw-hist-${tok}-$((6*7))`;
+			const dec = new TextDecoder();
+			let out = "";
+			const vm1 = await boot(t, { distro: img!.file, disks: [{ kind: "file", path: data }] });
+			vm1.onOutput((b) => { out += dec.decode(b, { stream: true }); });
+			await sh(vm1, "true");
+			vm1.write(`\n${cmd}\n`);
+			for (let i = 0; i < 600 && !out.includes(`kw-hist-${tok}-42`); i++) await new Promise((r) => setTimeout(r, 100));
+			assert.ok(out.includes(`kw-hist-${tok}-42`), `the console ran ${cmd}; output:\n${out.slice(-1000)}`);
+			// The shell exits only with the machine (poweroff here, a closed page on the web): the line must be in the file before.
+			let saved = "";
+			for (let i = 0; i < 50 && !saved.includes(cmd); i++) {
+				saved = await sh(vm1, `cat ${hist} 2>/dev/null || true`);
+				if (!saved.includes(cmd)) await new Promise((r) => setTimeout(r, 200));
+			}
+			assert.ok(saved.includes(cmd), `${hist} has the command while the shell runs: ${JSON.stringify(saved)}`);
+			await poweroff(vm1);
+			const vm2 = await boot(t, { distro: img!.file, disks: [{ kind: "file", path: data }] });
+			out = "";
+			vm2.onOutput((b) => { out += dec.decode(b, { stream: true }); });
+			await sh(vm2, "true");
+			vm2.write("\nhistory\n");
+			for (let i = 0; i < 600 && !out.includes(cmd); i++) await new Promise((r) => setTimeout(r, 100));
+			assert.ok(out.includes(cmd), `the next boot's console shell has it in its history; output:\n${out.slice(-1000)}`);
 			await poweroff(vm2);
 		});
 
@@ -447,3 +479,68 @@ for (const name of ["alpine", "debian"]) {
 		});
 	});
 }
+
+test("openDistroDisk({ sha256 }): the hash is the snapshot's stamp, so the same image at another path restores and another image does not", async () => {
+	// The first 64 KiB are all DistroDisk.open() reads: an erofs superblock labelled kwroot.
+	const img = new Uint8Array(65536);
+	new DataView(img.buffer).setUint32(1024, 0xe0f5e1e2, true);
+	img.set(new TextEncoder().encode("kwroot"), 1024 + 64);
+	const [a, b, c] = ["a", "b", "c"].map((n) => path.join(tmp, `sha-${n}.erofs`)) as [string, string, string];
+	writeFileSync(a, img);
+	writeFileSync(b, img);
+	utimesSync(b, 1, 1); // another mtime: without the hash, another stamp
+	img[1024 + 48] = 1; // another uuid: another image
+	writeFileSync(c, img);
+	const saved = await openDistroDisk(a, { sha256: sha(a) });
+	const state = [saved.snapshotState()];
+	assert.equal(state[0]!.stamp, `sha256=${sha(a)}`);
+	const disks = [await openDistroDisk(b, { sha256: sha(b) }), await openDistroDisk(b), await openDistroDisk(c, { sha256: sha(c) })];
+	try {
+		assert.equal(snapshotDiskMismatch(state, [disks[0]!]), null);
+		assert.match(snapshotDiskMismatch(state, [disks[1]!]) ?? "", /the snapshot knows this image by its SHA-256 \(\w{64}\): give that as the distro's sha256/);
+		assert.match(snapshotDiskMismatch(state, [disks[2]!]) ?? "", /is not the disk of the snapshot/);
+		await assert.rejects(openDistroDisk(b, { sha256: sha(b).toUpperCase() }), /sha256 must be 64 lowercase hex digits/);
+	} finally {
+		for (const d of [saved, ...disks]) d.close();
+	}
+});
+
+test("a distro snapshot taken on a file restores over HTTP when both sides give the image's sha256 (issue #125)", async () => {
+	const img = new Uint8Array(65536);
+	new DataView(img.buffer).setUint32(1024, 0xe0f5e1e2, true);
+	img.set(new TextEncoder().encode("kwroot"), 1024 + 64);
+	img[1024 + 48] = 2;
+	const file = path.join(tmp, "sha-http.erofs");
+	writeFileSync(file, img);
+	const hash = sha(file);
+	// A Range server with an ETag of its own, as a CDN serves the image.
+	const server = http.createServer((req, res) => {
+		const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+		const head = { "accept-ranges": "bytes", etag: '"cdn-1"' };
+		if (!m) { res.writeHead(200, { ...head, "content-length": img.length }); res.end(img); return; }
+		const start = Number(m[1]), end = Math.min(img.length - 1, Number(m[2]));
+		res.writeHead(206, { ...head, "content-range": `bytes ${start}-${end}/${img.length}`, "content-length": end - start + 1 });
+		res.end(img.subarray(start, end + 1));
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/sha-http.erofs`;
+	const disks: { close(): void }[] = [];
+	try {
+		const plain = await openDistroDisk(file), hashed = await openDistroDisk(file, { sha256: hash });
+		disks.push(plain, hashed);
+		const overHttp = await openDistroDisk(url, { prefetch: false }), overHttpHashed = await openDistroDisk(url, { prefetch: false, sha256: hash });
+		disks.push(overHttp, overHttpHashed);
+		// Without the hash the stamps are the file's and the URL's: refused, with a message that says why.
+		assert.match(snapshotDiskMismatch([plain.snapshotState()], [overHttp]) ?? "",
+			/was changed by another program after the snapshot .*, or it is the same image from another file or URL/);
+		assert.equal(snapshotDiskMismatch([hashed.snapshotState()], [overHttpHashed]), null);
+		assert.match(snapshotDiskMismatch([plain.snapshotState()], [overHttpHashed]) ?? "", /was given a SHA-256, but the snapshot knows this image by its source/);
+		const other = await openDistroDisk(url, { prefetch: false, sha256: "0".repeat(64) });
+		disks.push(other);
+		assert.match(snapshotDiskMismatch([hashed.snapshotState()], [other]) ?? "", new RegExp(`was given the SHA-256 0{64}, the snapshot's image has ${hash}`));
+	} finally {
+		for (const d of disks) d.close();
+		server.closeAllConnections();
+		await new Promise<void>((r) => server.close(() => r()));
+	}
+});

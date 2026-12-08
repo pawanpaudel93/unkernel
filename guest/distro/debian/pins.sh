@@ -53,10 +53,10 @@ main/Contents-all.gz   0c2e2d099588073221d6eebb0a84e950f1728818faf527de9034d0116
 # Bump together: WLANDR_VERSION, WLANDR_SHA256 and wland's version in
 # web/package.json. build.sh takes a local relay from KW_WLANDR instead
 # (development).
-WLANDR_VERSION=v0.1.0-261125-0023837
+WLANDR_VERSION=v0.1.0-261208-e72f4c9
 WLANDR_TARBALL="wlandr-link-$WLANDR_VERSION-linux-arm64.tar.gz"
 WLANDR_URL="https://github.com/pithings/wland/releases/download/$WLANDR_VERSION/wlandr-link-linux-arm64.tar.gz"
-WLANDR_SHA256=135b4cc69996a9ee443ceda8b7122c2d9ede9101ef38c8db61a94775636baadd
+WLANDR_SHA256=eacd7d46be71dc0631159e0c95a999e6e480c795a42dacad14503b24dccf6916
 # xwayland-satellite (https://github.com/Supreeeme/xwayland-satellite,
 # MPL-2.0): rootless Xwayland for wland, X apps' windows as Wayland windows,
 # installed as /usr/lib/kw/xwayland-satellite, which wland's relay starts

@@ -86,6 +86,8 @@ pub const Kind = enum(u8) {
     /// Wd/Xd = Sn/Dn rounded to nearest with ties away (FCVTAS, FCVTAU:
     /// op 1 unsigned; q: Xd)
     cvta,
+    /// Wd = Dn truncated modulo 2^32, NZCV = 0Z00 (FJCVTZS; JSCVT only)
+    fjcvtzs,
     /// Dd = Sn (h 0) or Sd = Dn (h 1) (FCVT)
     fcvt,
     /// Sd/Dd = Sn/Dn rounded to an integral value (FRINTN, FRINTP, FRINTM,
@@ -143,6 +145,7 @@ pub fn decode(raw: u32) ?Fast {
     if (raw & 0xffe0_001f == 0xd400_0001) return .{ .kind = .svc };
     // FMOV (general): sf 0 0 11110 ftype 1 rmode opcode 000000 Rn Rd
     switch (raw & 0xffff_fc00) {
+        0x1e7e_0000 => return .{ .kind = .fjcvtzs, .d = d, .n = n, .raw = raw },
         0x1e26_0000 => return .{ .kind = .to_x, .d = d, .n = n, .mask = 0xffff_ffff }, // fmov wd, sn
         0x9e66_0000 => return .{ .kind = .to_x, .d = d, .n = n, .mask = ~@as(u64, 0) }, // fmov xd, dn
         0x9eae_0000 => return .{ .kind = .to_x, .d = d, .n = n, .h = 1, .mask = ~@as(u64, 0) }, // fmov xd, vn.d[1]
@@ -323,6 +326,7 @@ pub fn usage(f: Fast) Use {
         .fimm => cm.wr(vlo(f.d)),
         .fcsel => cm.rd(vlo(f.n)).with(cm.rd(vlo(f.m))).with(cm.wr(vlo(f.d))).with(.{ .flags_read = true }),
         .cvtf => cm.rd(if (f.vr) vlo(f.n) else xs(f.n)).with(cm.wr(vlo(f.d))),
+        .fjcvtzs => cm.rd(vlo(f.n)).with(cm.wr(xs(f.d))).with(.{ .flags_write = true }),
         .cvtz, .cvta, .cvtr => cm.rd(vlo(f.n)).with(cm.wr(if (f.vr) vlo(f.d) else xs(f.d))),
         .svc => .{},
     };
@@ -508,6 +512,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             }
             alu.exactNow(e);
         },
+        .fjcvtzs => fjcvtzs(e, f, at),
         .fcvt, .fminmax => {
             if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at)) fpFast(e, f, at);
         },
@@ -1559,6 +1564,74 @@ fn orFpsr(e: *Emit, l: u32) void {
     e.op(W.i32_wrap);
     e.op(W.i32_or);
     e.mem(W.i32_store, 2, fpsr_off);
+}
+
+/// Push the i32 "FPCR.FZ is clear".
+fn fzClear(e: *Emit) void {
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i32_load, 2, fpcr_off);
+    e.k32(@bitCast(c.FPCR_FZ));
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+}
+
+/// Use wasm truncation for finite magnitudes below 2^63. Outside this
+/// interval high significand bits may still contribute to the low word.
+fn fjcvtzs(e: *Emit, f: Fast, at: At) void {
+    if (e.cpu().priv.a64.isa & c.featureBit(.jscvt) == 0) return e.handBack(at.k, at.pc);
+    const input = srcLocal(e, vlo(f.n), cm.l_t + 4);
+    const integer = cm.l_t;
+    const flags = cm.l_t + 1;
+    e.get(input);
+    e.k64(0x7fff_ffff_ffff_ffff);
+    e.op(W.i64_and);
+    e.k64(@bitCast(@as(f64, 0x1p63)));
+    e.op(W.i64_lt_u);
+    fzClear(e);
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    e.handBack(at.k, at.pc);
+    e.close();
+
+    pushF(e, input, true);
+    e.op(Fo.i64_trunc_f64_s);
+    e.tee(integer);
+    e.op(W.i32_wrap);
+    e.op(W.i64_ext_u);
+    cm.set(e, xs(f.d));
+
+    // Overflow takes priority over inexact. Rounding back to double is
+    // exact here: any magnitude above 2^53 was integral to begin with.
+    e.k64(c.FPSR_IOC);
+    e.k64(c.FPSR_IXC);
+    e.k64(0);
+    e.get(integer);
+    e.op(Fo.f64_convert_i64_s);
+    pushF(e, input, true);
+    e.op(Fo.f64_ne);
+    e.op(W.select);
+    e.get(integer);
+    e.op(W.i32_wrap);
+    e.op(W.i64_ext_s);
+    e.get(integer);
+    e.op(W.i64_ne);
+    e.op(W.select);
+    e.set(flags);
+    orFpsr(e, flags);
+
+    e.k64(c.Z);
+    e.k64(0);
+    e.get(flags);
+    e.op(W.i64_eqz);
+    e.get(input);
+    e.k64(1 << 63); // -0 sets neither Z nor IXC
+    e.op(W.i64_ne);
+    e.op(W.i32_and);
+    e.op(W.select);
+    e.set(cm.l_nzcv);
+    alu.exactNow(e);
 }
 
 /// Float to integer, rounded toward zero (Z), nearest with ties away (A)

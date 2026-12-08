@@ -112,7 +112,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 warns if they differed, so a header change also needs a kernel commit and
 a patch re-export.
 
-- `KW_ABI_VERSION` is 5. `tlb.c` compares it with `kw_abi_version()` at
+- `KW_ABI_VERSION` is 6. `tlb.c` compares it with `kw_abi_version()` at
   boot and panics on a mismatch. Bump it in both copies on any change to
   the layout or the semantics; the header describes the current contract
   only. A new `KW_ISA_*` bit is an ABI change; implementing an extension
@@ -336,7 +336,9 @@ Node's `node:wasi`.
   Otherwise a loop of cheap syscalls never sees a timer tick and is never
   preempted (apt busy-polls dpkg's status pipe with `pselect()` after EOF,
   and dpkg would never run again).
-- While user code is busy, the kernel yields to the host every 20 ms.
+- While user code is busy, or while a task loops in the kernel
+  (`kw_cond_resched_poll()`, on UP and on CPU 0 of SMP), the kernel yields
+  to the host at most every 20 ms.
   After idle and after a yield it sets the console bit itself when stdin is
   readable, for hosts that never write `wasm_host_irqs`.
 - Every slice end reads the monotonic clock (`clock_time_get`) before
@@ -399,9 +401,9 @@ MTE, PAC, BTI, GCS or POE.
 - Features (cpu.c): AT_HWCAP is FP | ASIMD | CPUID (kwemu answers the ID
   registers; `KW_HWCAP_CPUID`) | the KW_ISA_* features `kw_set_isa()`
   enabled: AES, PMULL, SHA1, SHA2, CRC32 (HWCAP bits 3 to 7), LSE
-  (HWCAP_ATOMICS, bit 8, listed as `atomics`), SHA3 (bit 17), DOTPROD
-  (HWCAP_ASIMDDP, bit 20, listed as `asimddp`; `dotprod` also names it in
-  `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
+  (HWCAP_ATOMICS, bit 8, listed as `atomics`), JSCVT (bit 13), SHA3 (bit
+  17), DOTPROD (HWCAP_ASIMDDP, bit 20, listed as `asimddp`; `dotprod` also
+  names it in `kw.isa=`), SHA512 (bit 21). The `/proc/cpuinfo` `Features` line lists
   the same names in HWCAP order, with arm64's other fields for kwemu's
   MIDR_EL1 (implementer 0x00, architecture 8, variant 0x0, part 0x000,
   revision 0) and BogoMIPS from `loops_per_jiffy` (2000.00). User space

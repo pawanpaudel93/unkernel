@@ -29,7 +29,7 @@ kernel never decodes an MRS.
   CRm = 2..7, any op2 (`idReg`): visible fields describe kwemu, hidden
   ones show Linux's safe values. ID_AA64PFR0_EL1 = 0x11 (FP and AdvSIMD
   without FP16), ID_AA64DFR0_EL1 = 6, ID_AA64MMFR0_EL1 =
-  0x00000111ff000000, ID_AA64ISAR0_EL1 from the enabled features (below),
+  0x00000111ff000000, ID_AA64ISAR0_EL1 and ID_AA64ISAR1_EL1 from the enabled features (below),
   every other register 0 (no RDM, PAuth, SB, LSE2, ...; AArch32 registers
   read 0). CRm = 1 and the rest of CRm = 0 are ILLEGAL (Linux sends
   SIGILL).
@@ -65,6 +65,9 @@ kernel never decodes an MRS.
 | LSE | ATOMICS | Atomic = 2 | LD<op>, SWP, CAS, CASP |
 | SHA3 | SHA3 | SHA3 = 1 | EOR3, BCAX, RAX1, XAR |
 | DOTPROD | ASIMDDP | DP = 1 | SDOT, UDOT (vector, by element) |
+
+JSCVT adds FJCVTZS. Its HWCAP is JSCVT (bit 13) and its ID field is
+ID_AA64ISAR1_EL1.JSCVT (1 when enabled).
 
 The architecture has no SHA-512 without SHA-256, so `kw_set_isa` keeps
 SHA512 only with SHA2: `kw.isa=-sha2` turns both off, `kw.isa=-sha512`

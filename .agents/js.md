@@ -243,7 +243,10 @@ parts that are easy to get wrong.
   mtime; HttpBase: URL, size, ETag). A disk without these methods (a
   custom BlockDevice) makes `snapshot()` reject. The distro image
   (Disks, below) is the snapshot's first disk; its identity is its
-  content (`DistroDisk`), with the underlying disk's stamp.
+  content (`DistroDisk`), with the underlying disk's stamp, or the
+  image's SHA-256 when the caller gives one (a `file` or `http` spec's
+  `sha256`, `openDistroDisk()`'s), so the snapshot restores with the same
+  image from another place.
 - Devices in snapshots (`Kernel.saveDevices()`/`restoreDevices()`): each
   host class has `saveState()` and `restoreState()` for what the kernel
   told it once and does not tell a restored host again. A key in

@@ -152,6 +152,7 @@ static int failures;
 #include <sys/sysmacros.h>
 #include <sys/ucontext.h>
 #include <linux/vm_sockets.h>
+#include <sound/asound.h>
 #include <linux/userfaultfd.h>
 #include <linux/rtnetlink.h>
 #include <linux/fib_rules.h>
@@ -193,6 +194,7 @@ static const struct a64_feat {
 	{ "crc32", 1UL << 7,  1, 0x1ac14000 },	/* crc32b w0, w0, w1 */
 	{ "atomics", 1UL << 8, 1, 0xf8ff03e0 },	/* ldaddal xzr, x0, [sp] */
 	{ "cpuid", 1UL << 11, 0, 0xd5380600 },	/* mrs x0, id_aa64isar0_el1 */
+	{ "jscvt", 1UL << 13, 1, 0x1e7e0000 },	/* fjcvtzs w0, d0 */
 	{ "sha3",  1UL << 17, 1, 0xce618c00 },	/* rax1 v0.2d, v0.2d, v1.2d */
 	{ "asimddp", 1UL << 20, 1, 0x4e819420 },	/* sdot v0.4s, v1.16b, v1.16b */
 	{ "sha512", 1UL << 21, 1, 0xcec08020 },	/* sha512su0 v0.2d, v1.2d */
@@ -416,6 +418,8 @@ static void isa_checks(void)
 	if (hwcap & (1UL << 11)) {
 		unsigned long isar0 = MRS(id_aa64isar0_el1), want_isar0 = 0;
 
+		CHECK(MRS(id_aa64isar1_el1) == ((hwcap & (1UL << 13)) >> 1),
+		      "ID_AA64ISAR1_EL1.JSCVT matches AT_HWCAP");
 		if (hwcap & (1UL << 3))
 			want_isar0 |= (hwcap & (1UL << 4) ? 2UL : 1UL) << 4;
 		if (hwcap & (1UL << 5))
@@ -3048,6 +3052,32 @@ static const char *chrdev_node(const char *dev, const char *tmp, unsigned int ma
 }
 
 /*
+ * The ALSA timer device (SND_PCM_TIMER, which selects SND_TIMER), with or
+ * without a sound card: /dev/snd/timer (116:33; chrdev_node) answers its
+ * protocol version. alsa-lib's dmix waits on the PCM timer of the card it
+ * shares, and does not open without it.
+ */
+static void sound_timer_checks(void)
+{
+	const char *node = NULL;
+	int made = 0, fd = -1, ver = 0, rc = -1, err = 0;
+
+	node = chrdev_node("/dev/snd/timer", "/tmp/.kwtest-snd-timer", 116, 33, &made);
+	if (!node)
+		err = errno;
+	else if ((fd = open(node, O_RDONLY | O_CLOEXEC)) < 0)
+		err = errno;
+	else if ((rc = ioctl(fd, SNDRV_TIMER_IOCTL_PVERSION, &ver)))
+		err = errno;
+	if (fd >= 0)
+		close(fd);
+	if (made)
+		unlink(node);
+	CHECK(!rc, "sound timer: /dev/snd/timer %s (protocol %d.%d.%d)", rc ? strerror(err) : "ok",
+	      ver >> 16, (ver >> 8) & 0xff, ver & 0xff);
+}
+
+/*
  * AF_VSOCK (kwvsock, net/vmw_vsock/kwvsock.c). The guest's CID comes from
  * /dev/vsock (its minor from /proc/misc; chrdev_node). With a host device
  * (the CLI's and the page's default) it is 3, and a connect to host port 9,
@@ -5592,6 +5622,7 @@ int main(int argc, char **argv)
 	uaccess_checks();
 	vaspace_checks();
 	input_handler_checks();
+	sound_timer_checks();
 	vsock_checks();
 	ninep_checks();
 	fuse_checks();
