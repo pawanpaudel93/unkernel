@@ -40,7 +40,15 @@
 //               writes data and HEAD, the worker TAIL): console bytes, and
 //               evdev calls as (op, a, b) Float64 triples (EVDEV_OP; moveTo
 //               takes fractions). Nothing is merged or reordered; what does
-//               not fit waits on the owner's side, in order, and is retried.
+//               not fit waits on the owner's side, in order, and is retried
+//               when the worker has made room: the worker drains every ring
+//               at once and calls Atomics.notify after each TAIL store, and
+//               the owner waits with Atomics.waitAsync on one TAIL it saw
+//               (at most RETRY_MS; a plain timer where there is no
+//               Atomics.waitAsync). A timer alone fired about once a second
+//               in a hidden page, and a GPU reply that filled the vsock ring
+//               (a 128-token answer filled it 13 times) waited that long
+//               each time (Brave, 2026-12-08).
 //   SHM_HEAD/SHM_TAIL  a third such ring: ShmFile.read() calls as (seq, id,
 //               offset, length) Float64 quadruples, which the worker copies
 //               at once (ShmDevice.read) and answers with a "shm-read"
@@ -101,7 +109,7 @@ const SHM_AT = CTL_BYTES + CON_CAP + EV_CAP * 24;
 const VS_CAP = 1 << 19;
 const VS_AT = SHM_AT + SHM_CAP * 32;
 const CTL_SIZE = VS_AT + VS_CAP;
-/** How soon the owner retries input that did not fit in a ring. */
+/** How soon the owner retries input that did not fit in a ring, at the latest (sooner when the worker notifies). */
 const RETRY_MS = 2;
 
 /** Frame buffer header: STATE, then w, h, seq, format per slot; the pixels start at FRAME_DATA. */
@@ -148,7 +156,8 @@ export class SharedOwner {
 	#conPending: Uint8Array[] = [];
 	#evPending: number[] = [];
 	#vsPending: Uint8Array[] = [];
-	#retry: ReturnType<typeof setTimeout> | undefined;
+	/** The retry of what did not fit: none, a timer, or a wait on a ring's TAIL (it ends by itself, in RETRY_MS at most). */
+	#retry: { timer: ReturnType<typeof setTimeout> } | "wait" | undefined;
 	#closed = false;
 	readonly frames = new SharedFrames();
 
@@ -244,7 +253,8 @@ export class SharedOwner {
 	/** The kernel exited: drop what waits; shm reads on their way fail with `error()`. */
 	close(error?: () => Error): void {
 		this.#closed = true;
-		clearTimeout(this.#retry);
+		if (typeof this.#retry === "object") clearTimeout(this.#retry.timer);
+		this.#retry = undefined;
 		this.#conPending = [];
 		this.#evPending = [];
 		this.#vsPending = [];
@@ -252,10 +262,12 @@ export class SharedOwner {
 		this.#shmReads.clear();
 	}
 
-	/** Move what waits into the rings, as far as it fits; retry the rest soon. */
+	/** Move what waits into the rings, as far as it fits; retry the rest when the worker has made room. */
 	#pump(): void {
 		const c = this.#ctl;
 		let wrote = false;
+		// A TAIL of a ring that is left with something waiting, and its value here (what the retry waits on).
+		let waitAt = -1, waitSeen = 0;
 		// Console bytes.
 		if (this.#conPending.length) {
 			let head = Atomics.load(c, CON_HEAD);
@@ -275,6 +287,10 @@ export class SharedOwner {
 				wrote = true;
 			}
 			Atomics.store(c, CON_HEAD, head);
+			if (this.#conPending.length) {
+				waitAt = CON_TAIL;
+				waitSeen = tail;
+			}
 		}
 		// Evdev calls.
 		if (this.#evPending.length) {
@@ -295,11 +311,16 @@ export class SharedOwner {
 				q.splice(0, n * 3);
 				wrote = true;
 			}
+			if (q.length && waitAt < 0) {
+				waitAt = EV_TAIL;
+				waitSeen = tail;
+			}
 		}
 		// Vsock packets: whole records only.
 		if (this.#vsPending.length) {
 			let head = Atomics.load(c, VS_HEAD);
-			let free = VS_CAP - ((head - Atomics.load(c, VS_TAIL)) | 0);
+			const tail = Atomics.load(c, VS_TAIL);
+			let free = VS_CAP - ((head - tail) | 0);
 			const q = this.#vsPending, ring = this.#vs;
 			let n = 0;
 			for (; n < q.length && 4 + q[n]!.length <= free; n++) {
@@ -316,13 +337,35 @@ export class SharedOwner {
 				Atomics.store(c, VS_HEAD, head);
 				wrote = true;
 			}
+			if (q.length && waitAt < 0) {
+				waitAt = VS_TAIL;
+				waitSeen = tail;
+			}
 		}
 		if (wrote) this.#ring();
-		if ((this.#conPending.length || this.#evPending.length || this.#vsPending.length) && this.#retry === undefined)
-			this.#retry = setTimeout(() => {
-				this.#retry = undefined;
-				if (!this.#closed) this.#pump();
-			}, RETRY_MS);
+		if (waitAt >= 0 && this.#retry === undefined) this.#retryAfter(waitAt, waitSeen);
+	}
+
+	/**
+	 * Pump again once the worker moved TAIL `at` from `seen` (it drains every
+	 * ring at once and notifies after each TAIL store), or after RETRY_MS.
+	 * Atomics.waitAsync: a hidden page runs a timer about once a second, a
+	 * wait's own timeout on time (Brave, 2026-12-08).
+	 */
+	#retryAfter(at: number, seen: number): void {
+		const again = () => {
+			this.#retry = undefined;
+			if (!this.#closed) this.#pump();
+		};
+		if (typeof Atomics.waitAsync !== "function") {
+			this.#retry = { timer: setTimeout(again, RETRY_MS) };
+			return;
+		}
+		this.#retry = "wait";
+		const w = Atomics.waitAsync(this.#ctl, at, seen, RETRY_MS);
+		// "not-equal": the worker made room since the pump looked.
+		if (w.async) w.value.then(again);
+		else queueMicrotask(again);
 	}
 
 	/** Tell the worker: BELL, then a "kick" message if the kernel waits idle (its event loop is free then). */
@@ -528,6 +571,7 @@ export class SharedServer {
 			if (cn > first) out.set(this.#con.subarray(0, cn - first), first);
 			ct = (ct + cn) | 0;
 			Atomics.store(c, CON_TAIL, ct);
+			Atomics.notify(c, CON_TAIL);
 			t.write(out);
 		}
 		// Evdev calls.
@@ -540,6 +584,7 @@ export class SharedServer {
 				if (ev) applyEvdev(ev, this.#ev[at]!, this.#ev[at + 1]!, this.#ev[at + 2]!);
 			}
 			Atomics.store(c, EV_TAIL, et);
+			Atomics.notify(c, EV_TAIL);
 		}
 		this.drainShm();
 		// Vsock packets.
@@ -558,6 +603,7 @@ export class SharedServer {
 				t.vsock?.(pkt);
 			}
 			Atomics.store(c, VS_TAIL, vt);
+			Atomics.notify(c, VS_TAIL);
 		}
 		this.#serveFrames(t.kernel, running);
 	}

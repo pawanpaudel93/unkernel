@@ -4138,6 +4138,69 @@ test("sound ring: the owner delivers states and PCM in the kernel's order, whate
 	assert.match(logs.join("\n"), /sound ring was full: \d+ bytes/);
 });
 
+test("shared transport: vsock packets that did not fit go in once the worker drains the ring (Atomics.notify), else at a timer; none after close()", async () => {
+	const { SharedOwner, SharedServer, newSharedControl } = await import("../js/core/worker-shared.ts");
+	const waitAsync = Atomics.waitAsync;
+	const turns = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+	// 10 packets of the largest size: 7 fit in the 512 KiB ring, 3 wait on the owner's side.
+	const packets = () => Array.from({ length: 10 }, (_, i) => new Uint8Array(65580).fill(i + 1));
+	const setup = () => {
+		const buf = newSharedControl();
+		const owner = new SharedOwner(buf, () => assert.fail("no message: the kernel runs"));
+		const server = new SharedServer(buf, () => {}, () => {});
+		const got: number[] = [];
+		const kernel = { poller: null, idleWake: undefined } as unknown as import("../js/core/worker-shared.ts").SharedServerTarget["kernel"];
+		server.attach({ kernel, write: () => {}, resize: () => {}, evdev: undefined, vsock: (p) => got.push(p[0]!) });
+		return { owner, server, got };
+	};
+	try {
+		// The wait's own timeout is an hour here, so only the worker's notify can wake the owner.
+		Atomics.waitAsync = ((a: Int32Array, i: number, v: number) => waitAsync(a, i, v, 3_600_000)) as typeof Atomics.waitAsync;
+		{
+			const { owner, server, got } = setup();
+			owner.vsock(packets());
+			server.drain(true);
+			assert.deepEqual(got, [1, 2, 3, 4, 5, 6, 7]);
+			await turns();
+			server.drain(true);
+			assert.deepEqual(got, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], "the rest went in when the worker made room");
+			owner.close();
+		}
+		{
+			// close() while a wait is on: the wake that follows writes nothing.
+			const { owner, server, got } = setup();
+			owner.vsock(packets());
+			owner.close();
+			server.drain(true);
+			await turns();
+			server.drain(true);
+			assert.equal(got.length, 7);
+		}
+		// No Atomics.waitAsync: a timer retries.
+		(Atomics as { waitAsync?: unknown }).waitAsync = undefined;
+		{
+			const { owner, server, got } = setup();
+			owner.vsock(packets());
+			server.drain(true);
+			for (let i = 0; i < 100 && got.length < 10; i++) {
+				await new Promise((r) => setTimeout(r, 5));
+				server.drain(true);
+			}
+			assert.deepEqual(got, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+			// close() clears the timer.
+			const s2 = setup();
+			s2.owner.vsock(packets());
+			s2.owner.close();
+			s2.server.drain(true);
+			await new Promise((r) => setTimeout(r, 20));
+			s2.server.drain(true);
+			assert.equal(s2.got.length, 7);
+		}
+	} finally {
+		Atomics.waitAsync = waitAsync;
+	}
+});
+
 test("yieldToEventLoop() resolves concurrently and across turns without setImmediate", async () => {
 	const { yieldToEventLoop } = await import("../js/core/wasi.ts");
 	const g = globalThis as { setImmediate?: typeof setImmediate };
