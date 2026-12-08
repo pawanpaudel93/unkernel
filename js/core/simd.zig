@@ -27,10 +27,10 @@ export fn isZero(length: usize) u32 {
     return 1;
 }
 
-/// XRGB8888 to RGBA with alpha 255, in place; `length` is whole 16-byte vectors.
-export fn rgba(length: usize) void {
+/// Swap red and blue in place. alpha_mask is 0xff000000 for XRGB and 0 for ARGB.
+export fn rgba(length: usize, alpha_mask: u32) void {
     const order: @Vector(16, i32) = .{ 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15 };
-    const alpha: Bytes = .{ 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255 };
+    const alpha: Bytes = @bitCast(@as(@Vector(4, u32), @splat(alpha_mask)));
     if (length > scratch.len or length % @sizeOf(Bytes) != 0) return;
     var i: usize = 0;
     while (i < length) : (i += @sizeOf(Bytes)) {

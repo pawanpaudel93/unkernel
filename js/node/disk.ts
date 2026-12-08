@@ -70,7 +70,7 @@ export class FileDisk implements BlockDevice {
 		if (!readOnly) {
 			try {
 				const j = JSON.parse(fs.readFileSync(this.sidecar, "utf8")) as { uid?: unknown; gen?: unknown };
-				if (typeof j.uid === "string" && Number.isSafeInteger(j.gen)) {
+				if (typeof j?.uid === "string" && Number.isSafeInteger(j.gen)) {
 					this.uid = j.uid;
 					this.gen = j.gen as number;
 				}
@@ -83,10 +83,10 @@ export class FileDisk implements BlockDevice {
 		return `${this.path}.kwsnap`;
 	}
 
-	#writeSidecar(): void {
+	#writeSidecar(gen: number): void {
 		const fd = fs.openSync(this.sidecar, "w");
 		try {
-			fs.writeSync(fd, JSON.stringify({ uid: this.uid, gen: this.gen }) + "\n");
+			fs.writeFileSync(fd, JSON.stringify({ uid: this.uid, gen }) + "\n");
 			fs.fdatasyncSync(fd);
 		} finally {
 			fs.closeSync(fd);
@@ -104,7 +104,7 @@ export class FileDisk implements BlockDevice {
 		if (!this.readOnly) {
 			this.flush();
 			this.uid ??= randomBytes(16).toString("hex");
-			this.#writeSidecar();
+			this.#writeSidecar(this.gen);
 			this.#sealed = true;
 		}
 		return { state: this.snapshotState(), done: Promise.resolve() };
@@ -129,9 +129,9 @@ export class FileDisk implements BlockDevice {
 	write(off: number, views: Uint8Array[]): void {
 		if (this.#sealed) {
 			// A new generation, durable before the data it covers.
-			this.#sealed = false;
+			if (this.uid !== undefined) this.#writeSidecar(this.gen + 1);
 			this.gen++;
-			if (this.uid !== undefined) this.#writeSidecar();
+			this.#sealed = false;
 		}
 		for (const v of views) {
 			writeAt(this.fd, v, off);
@@ -193,13 +193,14 @@ export async function openDisk(spec: string, { snapshot = false, readOnly = fals
 
 /**
  * A distro image (a path, or an http(s) URL served with Range support,
- * prefetched as its distro header or `prefetch` says; a file ignores it) as
+ * prefetched as its distro header or `prefetch` says, its ranges checked as
+ * `ignoreValidator` says; a file ignores both) as
  * the read-only disk createKernel({ distro }) takes, for a caller that
  * needs the disk before booting (snapshotDiskMismatch(); the distro is the
  * snapshot's first disk). createKernel({ distro: path }) opens it the same way.
  */
-export async function openDistroDisk(src: string, { prefetch, log }: { prefetch?: number | false; log?: (msg: string) => void } = {}): Promise<DistroDisk> {
-	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, log })) : new FileDisk(src, { readOnly: true });
+export async function openDistroDisk(src: string, { prefetch, ignoreValidator, log }: { prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void } = {}): Promise<DistroDisk> {
+	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, ignoreValidator, log })) : new FileDisk(src, { readOnly: true });
 	try {
 		return await DistroDisk.open(dev, { name: src, log });
 	} catch (e) {

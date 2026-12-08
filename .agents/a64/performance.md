@@ -380,7 +380,11 @@ evicts 78-706 compiled blocks per step after the first.
   handlers about 25 more. `kw_run`'s loop (JIT on): 71-74 cycles, 114-117
   instructions and about 0.4 mispredicts per iteration, stalling on the
   block-table load and the exec-TLB generation load. A decode: 2100-3640
-  cycles, 4400-7860 host instructions (about 300 per guest instruction).
+  cycles, 4400-7860 host instructions (about 300 per guest instruction);
+  since then the decoder returns a packed integer struct, which took 29-31%
+  off its own part of a decode (2026-12-05: `ops.decode` 1360-1440 to 990
+  cycles per decode on npm, 190-197 to 134 host instructions per decoded
+  instruction).
   Compiled modules: 10-12 cycles, 17 host instructions per guest
   instruction, about 2.4x cheaper than decoded (time share against
   instruction share from the guest profile: 2.5-3.6x). Compiling is 4.6%
@@ -453,7 +457,13 @@ Node, Bun and Claude Code (Where the time goes), in this order:
    reuse a compile of the same bytes in another thread, so sharing would
    save only kwemu's own gathering and emitting.
 4. **A cheaper decoder**, only if decode stays above about 8% of npm's
-   time (about 300 host instructions per decoded guest instruction).
+   time. 2026-12-05: decode, revalidation and code marking were 14% of
+   `npm --version`'s main thread and 7.5% of `node -e 0`'s; about 98% of
+   decodes repeat one done earlier in the boot (half after a nursery
+   reset, half after a block-table replacement). The decoder's packed
+   return value came out of this (npm and node 1-4% faster, `claude
+   --help` even); `Blocks.decode`'s own code (670-1000 cycles per decode)
+   and the re-decodes are what is left.
 
 Smaller: tier op kinds for LDAR/STLR and LSE (generic ops are 0.1-1.6% of
 these programs' instructions). Not worth revisiting: the compile

@@ -347,8 +347,8 @@ Open:
     Suspend and resume (web.md). A snapshot stays restorable only
     while its disks are unchanged; vsock sessions and guest TCP
     connections do not survive a restore (the guest's ends are reset), but
-    host file systems do, with their open files (in worker mode only with
-    `commit`: other worker-mode snapshots refuse while anything is
+    host file systems do, with their open files (in worker mode a
+    snapshot waits as one with `commit` does while anything is
     mounted). Next, roughly in order:
     - **Rewind and fork**: restore one snapshot again after the disk moved
       on, or several times. Needs the disk state frozen at the seal, e.g.

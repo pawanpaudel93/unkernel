@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 270 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_defconfig  | 274 ++++++++++++++++++++++++++++++++
  arch/wasm/configs/kw_smp.config |  32 ++++
- 2 files changed, 302 insertions(+)
+ 2 files changed, 306 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,7 +43,7 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,274 @@
 +# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -90,6 +90,10 @@ new file mode 100644
 +# CONFIG_MODULES is not set
 +CONFIG_SECCOMP=y
 +CONFIG_SECCOMP_FILTER=y
++# Landlock (with the LSM framework): sandbox runtimes that confine their own
++# workloads need it, such as OpenShell's openshell-sandbox (ABI 3 or later)
++CONFIG_SECURITY=y
++CONFIG_SECURITY_LANDLOCK=y
 +CONFIG_BINFMT_ELF=y
 +CONFIG_BINFMT_SCRIPT=y
 +CONFIG_BINFMT_MISC=y

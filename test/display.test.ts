@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 mizchi
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// XRGB8888 to RGBA conversion (js/core/display.ts, with js/core/simd.ts)
+// Framebuffer to RGBA conversion (js/core/display.ts, with js/core/simd.ts)
 // without a kernel.
 //
 //   node --test test/display.test.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DisplayHost, FOURCC_XRGB8888, xrgbToRgba } from "../js/core/display.ts";
+import { DisplayHost, FOURCC_ARGB8888, FOURCC_XRGB8888, xrgbToRgba } from "../js/core/display.ts";
 
 /** Packed XRGB8888 pixels with distinct channels, and their RGBA. */
 function pattern(width: number, height: number, buffer?: ArrayBufferLike, offset = 0): { input: Uint8Array; expected: Uint8ClampedArray } {
@@ -48,19 +48,22 @@ test("packed framebuffer conversion from a shared buffer at an offset, into a re
 	assert.deepEqual(xrgbToRgba(small.input, 31, 3), small.expected);
 });
 
-test("readRGBA() converts a packed scanout and one with padded rows", () => {
-	for (const pad of [0, 12]) {
+test("readRGBA() converts packed and padded rows in both pixel formats", () => {
+	for (const format of [FOURCC_XRGB8888, FOURCC_ARGB8888]) for (const pad of [0, 12]) {
 		const width = 1027, height = 300, stride = width * 4 + pad;
 		const { input, expected } = pattern(width, height);
-		const px = new Uint8Array(stride * height);
+		if (format === FOURCC_ARGB8888) {
+			for (let i = 3; i < expected.length; i += 4) expected[i] = input[i]!;
+		}
+		const px = new Uint8Array(stride * height - pad);
 		for (let y = 0; y < height; y++) px.set(input.subarray(y * width * 4, (y + 1) * width * 4), y * stride);
 		const display = new DisplayHost({ memory: () => new WebAssembly.Memory({ initial: 1 }) });
-		display.setScanout({ mode: { width, height, stride, format: FOURCC_XRGB8888 }, pixels: () => px });
+		display.setScanout({ mode: { width, height, stride, format }, pixels: () => px });
 		const out = new Uint8ClampedArray(expected.length);
 		const frame = display.readRGBA(out);
 		assert.ok(frame, `pad ${pad}`);
 		assert.equal(frame.data, out);
 		assert.deepEqual([frame.width, frame.height], [width, height]);
-		assert.deepEqual(frame.data, expected, `pad ${pad}`);
+		assert.deepEqual(frame.data, expected, `format ${format}, pad ${pad}`);
 	}
 });

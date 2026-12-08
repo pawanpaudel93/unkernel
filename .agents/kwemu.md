@@ -428,13 +428,22 @@ their GC runs, and a module costs more memory than the GC is told about
 (JavaScriptCore counts the kernel's wasm memory in its heap, so with 512
 MiB of RAM it waits for about 3 GB of further allocation; V8 in Chromium
 waits for about as much as the external memory it holds; Node for 64
-MiB). So `jit.ts` tracks modules with a FinalizationRegistry. While 256 or
-more freed modules are uncollected (`RETAINED_NUDGE`), it allocates and
-detaches an ArrayBuffer on every compile (not on a free, which is outside
-the compile window). The nudge starts at 64 MiB, doubles up to 4 GiB
+MiB). So `jit.ts` tracks modules with a FinalizationRegistry on their
+instances, which the table's functions keep alive until a free
+(SpiderMonkey's instance does not keep its Module object alive, so a
+Module can be collected while its code is still in the table). While 256
+or more freed modules are uncollected (`RETAINED_NUDGE`), it allocates
+and detaches an ArrayBuffer on every compile (not on a free, which is
+outside the compile window). The nudge starts at 64 MiB, doubles up to 4 GiB
 whenever nudges have seen no collection for 250 ms, and halves when an
-allocation fails. At 2048 uncollected (`RETAINED_LIMIT`) it refuses
-compiles, and kwemu interprets those blocks. Measured 2026-11-13: a
+allocation fails. In SpiderMonkey (Firefox's user agent) the nudge is not
+detached: its collection runs at the next tenured allocation, which
+`transfer(0)` makes before it detaches, and would keep the nudge and set
+the next threshold to 1.5 times memory plus nudge, so that after two such
+collections even 4 GiB nudges led to none; undetached ones add up to the
+threshold and are garbage at the collection. At 2048 uncollected
+(`RETAINED_LIMIT`) it refuses compiles, and kwemu interprets those
+blocks. Measured 2026-11-13: a
 14,000-module WebKit session stays at most ~620 uncollected with no
 refusals but grows by about 50 MiB (unexplained); Chromium stays below
 700. Counters: `collected`, `retained`, `maxRetained`, `gcNudges`,

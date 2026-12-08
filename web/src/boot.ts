@@ -2049,6 +2049,7 @@ export function start(): void {
 		void vm.exited.then(() => { vmExited = true; wasi?.close(); });
 		g.vm = vm;
 		KW.vm = vm;
+		KW.wasi = wasi;
 		// The desktop's machine (desktop.has(), machine$): it follows vm.exited, and the next boot's replaces it.
 		desktop.setMachine(vm);
 		// The Tailscale node's status (Settings, Network) and its Environment row, from its events.

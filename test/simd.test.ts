@@ -40,12 +40,14 @@ test("the SIMD module loads and its exports agree with plain loops", () => {
 		assert.equal(simd.sum16(len) >>> 0, sum, `sum16(${len})`);
 	}
 
-	simd.scratch.set(bytes);
-	simd.rgba(SIMD_SCRATCH_BYTES);
-	for (let i = 0; i < SIMD_SCRATCH_BYTES; i += 4) {
-		const want = [bytes[i + 2], bytes[i + 1], bytes[i], 255];
-		if (simd.scratch[i] !== want[0] || simd.scratch[i + 1] !== want[1] || simd.scratch[i + 2] !== want[2] || simd.scratch[i + 3] !== 255)
-			assert.fail(`rgba: pixel ${i / 4} is ${[...simd.scratch.subarray(i, i + 4)]}, not ${want}`);
+	for (const opaque of [0, 0xff000000]) {
+		simd.scratch.set(bytes);
+		simd.rgba(SIMD_SCRATCH_BYTES, opaque);
+		for (let i = 0; i < SIMD_SCRATCH_BYTES; i += 4) {
+			const want = [bytes[i + 2], bytes[i + 1], bytes[i], opaque ? 255 : bytes[i + 3]];
+			if (simd.scratch[i] !== want[0] || simd.scratch[i + 1] !== want[1] || simd.scratch[i + 2] !== want[2] || simd.scratch[i + 3] !== want[3])
+				assert.fail(`rgba: pixel ${i / 4} is ${[...simd.scratch.subarray(i, i + 4)]}, not ${want}`);
+		}
 	}
 });
 

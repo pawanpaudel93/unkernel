@@ -1026,7 +1026,11 @@ deploying the page needs no kernel toolchain.
   included (every few samples also `df`, and once per new listening socket
   an `ls -ln` of `/proc/<pid>/exe` and `fd/` for its owner, as the
   default user),
-  with the SDK's host counters, guest GL's (`vm.gl`) and guest Vulkan's
+  with the SDK's host counters, the WASI programs' busy time (`KW.wasi`,
+  `stats.busyMs`: the guest's `/proc/stat` sees kwwasi asleep while its
+  program computes on the host, so the CPU share adds that time as that
+  many CPUs' worth, at most 100 %, and the CPU tooltips and facts show
+  it), guest GL's (`vm.gl`) and guest Vulkan's
   (`vm.vk`: status and stats, read only, never `load()`; without `vm.vk`,
   the option off or no WebGPU, no Vulkan row or panel, as for GL; before
   the guest's first VkInstance its state, "not loaded"). Vulkan's rates
@@ -2746,9 +2750,10 @@ server). They use the newest Playwright Chromium in `~/.cache/ms-playwright`
 unless `--chrome PATH` or `CHROME=` is given. There is no WebKit test
 script.
 
-`open.test.ts` and `autosuspend.test.ts` are no browser tests: plain unit
-tests of `src/open.ts` and `src/autosuspend.ts` (`node --test
-web/test/open.test.ts web/test/autosuspend.test.ts`).
+`open.test.ts`, `autosuspend.test.ts` and `stats.test.ts` are no browser
+tests: plain unit tests of `src/open.ts`, `src/autosuspend.ts` and the
+sampler's parsing in `src/stats.ts` (`node --test web/test/open.test.ts
+web/test/autosuspend.test.ts web/test/stats.test.ts`).
 
 ## Engines
 

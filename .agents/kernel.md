@@ -15,7 +15,7 @@ break. Longer topics are in `.agents/kernel/`:
 ## Tree and patch workflow
 
 `vendor/src/linux-wasm-kernel` is a git tree on branch `kw-arm64-user`:
-base `7595a62d45e` (Linux v7.3.4 from kernel.org) plus one commit per
+base `5c986616994` (Linux v7.3.8 from kernel.org) plus one commit per
 patch in `kernel/patches/linux/`, applied in the order of its `series`
 file. On a fresh clone build.sh (`prepare_kernel_tree`) creates the
 branch with `git am` on a shallow fetch (`git fetch --deepen=100` for
@@ -30,14 +30,15 @@ the arch patch, which keeps about a quarter of its lines from his port,
 names him in a `Co-developed-by` trailer (keep it when rewording that
 patch). The virtio-gpu damage-clip backports keep their upstream author,
 the BPF arena patch is Greg Bell's (from unLAB), the FUSE readdir patch
-is minchenlee's, and every other patch
+is minchenlee's, a patch from another contributor keeps its author too
+(its `From:` line), and every other patch
 is Pooya Parsa's (set `user.name` and `user.email` in the kernel tree,
 so new commits are too).
 
 ```sh
 cd vendor/src/linux-wasm-kernel
 git commit -a          # a new patch, or `git commit --fixup X` and then
-                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 7595a62d45e
+                       # GIT_SEQUENCE_EDITOR=: git -c rebase.updateRefs=false rebase -i --autosquash 5c986616994
 cd ../../..
 kernel/build.sh kernel
 kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and series
@@ -49,8 +50,9 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
   for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
   device filters only), 9p `metatimeout`, the kthread park
-  points, the random vmfork reseed, the sched, kthread, workqueue and
-  csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
+  points, the cgroup freezer's trap left for a park cycle, the random
+  vmfork reseed, the sched, cpuset fork, kthread,
+  workqueue and csd hooks for tasks that stay on their CPU, the `cond_resched()` poll, the switch for NET_DEVMEM, the
   configurable default conntrack hash size and number of dummy
   devices, the switches for
   DRM_PANEL_BRIDGE, DRM_DDC and DRM_HDMI_INFOFRAMES, the virtio-gpu
@@ -74,7 +76,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   renames its file. `export-patches.sh --check TREE BASE..HEAD DIR` exits
   1 when DIR is not the export.
 - To check that the series applies to a clean base:
-  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 7595a62d45e && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
+  `git -C vendor/src/linux-wasm-kernel worktree add /path/x 5c986616994 && git -C /path/x am $(sed "s|^|$PWD/kernel/patches/linux/|" kernel/patches/linux/series)`,
   built with `KSRC=/path/x KOUT=vendor/build/kernel-x kernel/build.sh kernel`.
 - Kbuild runs the toolchain through
   `kernel/tools/fake-llvm/llvm-wrapper.py` (`LLVM=` is the wrapper,
@@ -315,8 +317,11 @@ Node's `node:wasi`.
   CPU 0), bt = 14 (kwbt: packets received,
   room to send, a controller attached or detached; on SMP also another
   CPU's sends for CPU 0).
-  Bits without a handler are cleared and
-  ignored. SMP adds a word per CPU and IPI bits 24-27
+  A bit taken before its driver has a handler is cleared and marked
+  pending in its `irq_desc`; `request_irq()` (or `enable_irq()`) raises
+  it again on CPU 0 (`wasm_irq_retrigger()`, irq.c), so a snapshot asked
+  for while the kernel boots waits for kwparkd instead of being lost.
+  SMP adds a word per CPU and IPI bits 24-27
   (smp.md).
 - The timer is a one-shot deadline, checked against the host monotonic
   clock.
@@ -500,7 +505,7 @@ the quick loop and never builds SMP.
   `kernel/tools/fake-llvm`, the zig version and the JIT and stats options)
   and `_TIMESTAMP` (the newest author date on the tree, which a fresh `git
   am` reproduces), unless the environment sets them. The banner reads
-  `Linux version 7.3.4+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
+  `Linux version 7.3.8+ (unkernel@unkernel) (clang ..., LLD ...) #<id>
   [SMP] <date>`. A snapshot is matched to its kernel by `linux_banner`, so
   every build whose module may differ needs another banner; a different
   clang or wasm-ld changes it through the compiler line. Libraries given as

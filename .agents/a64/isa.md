@@ -118,10 +118,12 @@ LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN and SWP
 (`size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt`, routed from ldst.zig: bit 24 =
 0, bit 21 = 1, bits 11..10 = 00), CAS (from excl.zig: o2 = 1, o1 = 1) and
 CASP (o2 = 0, o1 = 1, size 0x), every size and A/L variant; ST<op> is
-LD<op> with Rt = XZR. ILLEGAL: all of it while `.lse` is off; V = 1
-(FEAT_LSFE); o3 = 1 with opc != 000 (LDAPR, ST64B, LD64B, RCW); CAS/CASP
-with Rt2 != 11111; CASP with an odd Rs or Rt. Rs = 30 in CASP pairs x30
-with XZR.
+LD<op> with Rt = XZR. LDAPR, LDAPRB and LDAPRH (FEAT_LRCPC: o3 = 1, opc
+= 100, A = 1, R = 0, Rs = 11111) run as LDAR, whose ordering is stronger,
+also while `.lse` is off; ID_AA64ISAR1_EL1.LRCPC stays 0. ILLEGAL: the
+rest while `.lse` is off; V = 1 (FEAT_LSFE); o3 = 1 with any other opc !=
+000 (ST64B, LD64B, RCW); CAS/CASP with Rt2 != 11111; CASP with an odd Rs
+or Rt. Rs = 30 in CASP pairs x30 with XZR.
 
 - **Results**: LD<op>/SWP write the old value, zero-extended, to Rt; CAS
   writes it to Rs whether the compare passed or not (B and H forms compare

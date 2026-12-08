@@ -5,7 +5,8 @@
 // Usage below (`unkernel --help`); exit codes: 0 power off, 1 halt (or boot
 // failure), 2 restart, 124 --timeout, 253 panic, 254 wasm trap, 255 fatal.
 
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
 import { availableParallelism } from "node:os";
@@ -276,7 +277,8 @@ as a PPM, with --display); handy for tests. Otherwise a piped stdin is
 the console input.
 
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
-it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown),
+it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
+when FILE cannot be written, the machine runs on and FILE stays as it was),
 and --restore FILE resumes one instead of booting, with the same kernel (the
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
@@ -743,7 +745,11 @@ if (interactive) {
 }
 
 // {save=FILE}, {suspend=FILE}: snapshot the running machine into FILE
-// (encodeSnapshot), and with stop, stop it. The exit waits for the file.
+// (encodeSnapshot), and with stop, stop it. The file is written next to FILE
+// and renamed over it once complete, so a failed write leaves FILE as it was.
+// {suspend} commits (snapshot({ commit })): the kernel stops only once the
+// file is in place, and runs on when it cannot be written. The exit waits
+// for the file.
 let snapshotWrite: Promise<void> | null = null;
 function saveSnapshot(file: string, stop: boolean): Promise<void> {
 	const p = (snapshotWrite ?? Promise.resolve()).then(() => writeSnapshot(file, stop));
@@ -752,14 +758,27 @@ function saveSnapshot(file: string, stop: boolean): Promise<void> {
 }
 async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	const t = performance.now();
-	try {
-		const snap = await vm.snapshot({ stop });
+	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
 		const tSnap = performance.now() - t;
 		const bytes = encodeSnapshot(snap);
-		writeFileSync(file, bytes);
+		const tmp = `${file}.${process.pid}.tmp`;
+		try {
+			await writeFile(tmp, bytes, { flush: true, signal });
+			// Given up meanwhile (the commit timed out): the kernel runs on, so FILE must not change.
+			signal?.throwIfAborted();
+			renameSync(tmp, file);
+		} catch (e) {
+			rmSync(tmp, { force: true });
+			throw e;
+		}
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes.length / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
 			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
+	};
+	try {
+		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
+		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000 });
+		else await persist(await vm.snapshot());
 	} catch (e) {
 		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
 	}
@@ -902,6 +921,6 @@ if (timeout > 0) {
 	setTimeout(() => finish({ code: 124, reason: `timeout after ${timeout}s`, kind: "stopped" }), timeout * 1000);
 }
 vm.exited.then(async (res) => {
-	await snapshotWrite; // {suspend=FILE} stops the kernel before its file is written
+	await snapshotWrite; // a {save=FILE} may still be writing
 	finish(res);
 });

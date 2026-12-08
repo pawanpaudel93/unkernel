@@ -402,6 +402,12 @@ for (const name of ["alpine", "debian"]) {
 			assert.equal(r.exitCode, 127, r.stderr);
 			// As root (through sudo): Alpine fetches its index first, Debian runs apt-get.
 			assert.match(r.stderr, name === "alpine" ? /rg: not found, fetching the apk index/ : /rg: not found, sudo apt-get install ripgrep/);
+			// A name that differs from a command in PATH only by its case is a typo (a phone's
+			// keyboard capitalises the line), not a package: named at once, the package manager
+			// not asked, so the prompt returns.
+			const typo = await vm.exec(cnf, ["Ls"], EXEC);
+			assert.equal(typo.exitCode, 127, typo.stderr);
+			assert.match(typo.stderr, name === "alpine" ? /^sh: Ls: not found \(ls: only the case differs\)\n$/ : /^bash: Ls: command not found \(ls: only the case differs\)\n$/);
 			if (name === "alpine") {
 				// A fixed version, so that the shim goes on to the library before any download.
 				const s = await vm.exec("node", ["--version"], { ...EXEC, env: { KW_NODE_VERSION: "24.0.0" } });
@@ -410,6 +416,10 @@ for (const name of ["alpine", "debian"]) {
 			} else {
 				// A failed install fetches the lists; the update fails too, so no second install.
 				assert.match(r.stderr, /fetching the package lists/);
+				// HEAD is a package's command (libwww-perl): installed, not reported as a typo of head.
+				const head = await vm.exec(cnf, ["HEAD"], EXEC);
+				assert.equal(head.exitCode, 127, head.stderr);
+				assert.match(head.stderr, /HEAD: not found, sudo apt-get install libwww-perl/);
 				const d = await vm.exec("docker", ["ps"], EXEC);
 				assert.equal(d.exitCode, 127, d.stderr);
 				assert.match(d.stderr, /docker: sudo apt-get install docker\.io docker-cli crun/);
@@ -421,6 +431,8 @@ for (const name of ["alpine", "debian"]) {
 				// Both ran apt-get as root.
 				assert.equal(await sh(vm, "cat /tmp/kw-apt.log"), [
 					"0 install -y -q --no-install-recommends ripgrep",
+					"0 update -q",
+					"0 install -y -q --no-install-recommends libwww-perl",
 					"0 update -q",
 					"0 install -y -q --no-install-recommends docker.io docker-cli crun",
 					"0 update -q",

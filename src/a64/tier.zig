@@ -85,24 +85,26 @@ pub const Blocks = struct {
             // the block's own start: those end it, so a loop re-enters it
             // without a lookup (see `run`).
             if (end and n + 1 < max_block) {
-                if (ops.sideExit(d.op.h)) |hx| {
-                    if (d.op.imm != pc) {
-                        d.op.h = hx;
+                if (ops.sideExit(d.h())) |hx| {
+                    if (d.imm != pc) {
+                        d.lo = (d.lo & ~@as(u64, 0xff)) | @intFromEnum(hx);
                         end = false;
                     }
-                } else if (d.op.h == .b or d.op.h == .bl) {
-                    const t = d.op.imm;
+                } else if (d.h() == .b or d.h() == .bl) {
+                    const t = d.imm;
                     if (t & ~page_mask == vpage and t != pc) {
-                        if (d.op.h == .bl) {
+                        if (d.h() == .bl) {
                             const link = (next -% vpage); // 4..4096: may be the next page
-                            d.op = .{ .h = .bl_f, .d = @truncate(link), .e = @truncate(link >> 8), .imm = t };
-                        } else d.op = .{ .h = .b_f, .imm = t };
+                            d.lo = ops.opLo(.bl_f, 0, 0, 0, @truncate(link), @truncate(link >> 8), 0, 0);
+                        } else d.lo = @intFromEnum(ops.H.b_f);
                         cur = t;
                         end = false;
                     }
                 }
             }
-            o[n] = d.op;
+            // Two 8-byte stores (assigning an Op stores it byte by byte).
+            const slot: *[2]u64 = @ptrCast(&o[n]);
+            slot.* = .{ d.lo, d.imm };
             n += 1;
             if (end or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }

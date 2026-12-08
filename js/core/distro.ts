@@ -39,7 +39,7 @@
 // first 64 KiB, so it is part of the identity.
 
 import { F_RO, readDistroHeader, type BlockDevice, type DiskSnapshotState, type HttpBaseStats, type MaybePromise } from "./block.ts";
-import { DEVICE_SPEC_VERSION, isDiskSpec, type DeviceContext, type DeviceRegistry, type DiskSpec } from "./devices.ts";
+import { DEVICE_SPEC_VERSION, buildDisks, closeDisk, isDiskSpec, type DeviceContext, type DeviceRegistry, type DiskSpec, type SkippedDisk } from "./devices.ts";
 import { BootError } from "./load.ts";
 
 /**
@@ -245,4 +245,21 @@ export async function openDistro(src: DistroSource, registry: DeviceRegistry | u
 		if (owned) try { (dev as { close?: () => void }).close?.(); } catch {}
 		throw new BootError("boot", `distro: ${(e as Error)?.message ?? e}`, { cause: e });
 	}
+}
+
+/**
+ * Open the distro option (if any, openDistro()) and build `items`
+ * (buildDisks()) at the same time. A failure is the distro's if it failed
+ * (it is the first disk), else the disks'; what the other opened is closed.
+ */
+export async function openDisks(src: DistroSource | undefined, items: ReadonlyArray<BlockDevice | DiskSpec>, registry: DeviceRegistry | undefined,
+	ctx: Omit<DeviceContext, "index">, toSpec?: (src: string | URL) => DiskSpec): Promise<{ distro?: { disk: DistroDisk; owned: boolean }; disks: BlockDevice[]; skipped: SkippedDisk[] }> {
+	const [distro, built] = await Promise.allSettled([
+		src === undefined ? undefined : openDistro(src, registry, ctx, toSpec),
+		buildDisks(items, registry, ctx),
+	]);
+	if (distro.status === "fulfilled" && built.status === "fulfilled") return { distro: distro.value, ...built.value };
+	if (distro.status === "fulfilled" && distro.value?.owned) distro.value.disk.close();
+	if (built.status === "fulfilled") await Promise.all(built.value.disks.filter((d) => !items.includes(d)).map(closeDisk));
+	throw distro.status === "rejected" ? distro.reason : (built as PromiseRejectedResult).reason;
 }

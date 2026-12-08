@@ -6,7 +6,7 @@
 // kernel is, how to read local files and how to start a worker. With
 // `worker: true` the kernel runs in a worker (worker-host.ts) instead.
 
-import type { BlockDevice, BlockStats } from "./block.ts";
+import { MAX_DEVS, type BlockDevice, type BlockStats } from "./block.ts";
 import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
@@ -32,8 +32,8 @@ import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStat
 import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
-import { buildDisks, buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
-import { openDistro, type DistroInfo, type DistroSource } from "./distro.ts";
+import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
 import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { checkWorkerOptions, createKernelInWorker, type WorkerKernel } from "./worker-host.ts";
@@ -71,8 +71,7 @@ export interface CreateKernelOptions {
 	 * TCP connections do not survive: the guest's ends are reset, except
 	 * detachable terminal sessions (spawn() with `detachable`), which the
 	 * guest keeps detached for attach() (the snapshot's `ttys`). Host file
-	 * systems do, inline and in worker mode (a worker's own snapshot keeps
-	 * them only with commit): `mounts` must give one for each mount path
+	 * systems do, inline and in worker mode: `mounts` must give one for each mount path
 	 * in the snapshot, read-only as it was, and the guest's open files on
 	 * it are opened again by path (a file gone meanwhile answers ESTALE);
 	 * nothing of their files is in the snapshot. Other `mounts` are
@@ -109,7 +108,8 @@ export interface CreateKernelOptions {
 	 * FileDisk on Node, or your own BlockDevice), or specs (devices.ts:
 	 * plain data such as { kind: "file", path } on Node or { kind: "data",
 	 * template: "bundled" } in browsers), which the instance builds, owns
-	 * and closes at exit. Worker mode takes specs only.
+	 * and closes at exit. Worker mode takes specs only. The kernel takes at
+	 * most 16 (MAX_DEVS), the distro image included: more is a BootError.
 	 */
 	disks?: Array<BlockDevice | DiskSpec>;
 	/**
@@ -179,8 +179,9 @@ export interface CreateKernelOptions {
 	 */
 	cpus?: number;
 	/**
-	 * A display: the guest gets /dev/fb0 (kwfb, XRGB8888), and frame() /
-	 * display read what it draws. true = 640x480; or a size; or a function
+	 * A display: the guest gets /dev/fb0 (kwfb, XRGB8888; straight ARGB8888
+	 * when booted with kwfb.alpha=1), and frame() / display read what it
+	 * draws. true = 640x480; or a size; or a function
 	 * returning the size wanted each time a program first opens the device
 	 * (e.g. the window's size; the kernel caps it at 1M pixels by dividing
 	 * by an integer; in worker mode it is asked ahead of time instead, see
@@ -441,7 +442,8 @@ export interface WorkerOption {
 	 * Worker mode with `restore`: hand the snapshot's memory buffer to the
 	 * worker instead of copying it (about 150 ms per 512 MiB), for a
 	 * snapshot that is used once; its `memory` is detached then (one of
-	 * 2 GiB or more is shared with the worker instead). Default false.
+	 * 2 GiB or more is shared with the worker instead, and the caller's view
+	 * of it is replaced by an empty one). Default false.
 	 */
 	transferRestore?: boolean;
 }
@@ -705,6 +707,15 @@ export function attachSerialBackends(host: SerialHost, list: SerialOption["attac
 /** The bluetooth option's `attach` (one that cannot be attached is logged). */
 export function attachBluetoothController(host: Bluetooth, controller: NonNullable<BluetoothOption["attach"]>, log: (msg: string) => void): void {
 	host.attach(controller).catch((e) => log(`[bluetooth] ${(e as Error)?.message ?? e}`));
+}
+
+/** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
+async function closeDisk(d: BlockDevice): Promise<void> {
+	try {
+		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") c.close();
+		else await c.store?.close?.();
+	} catch {}
 }
 
 function isBackend(n: NetDevice | NetBackend): n is NetBackend {
@@ -974,13 +985,7 @@ export class KernelInstance implements KernelHandle {
 
 	async #closeDisks(): Promise<void> {
 		await this.settled();
-		for (const d of this.#owned) {
-			try {
-				const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-				if (typeof c.close === "function") c.close();
-				else await c.store?.close?.();
-			} catch {}
-		}
+		for (const d of this.#owned) await closeDisk(d);
 	}
 
 	/** @internal Console output from the kernel. */
@@ -1050,7 +1055,7 @@ export class KernelInstance implements KernelHandle {
 	 * the guest goes on (SnapshotOptions, SnapshotCommitError).
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
-		const why = this.#mounts.snapshotBlocker(true);
+		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
 		return this.kernel.snapshot(opts);
 	}
@@ -1192,6 +1197,9 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	const restoring = opts.restore;
+	// transferRestore hands a snapshot's memory to one restore: detached, or left empty when shared.
+	if (restoring && !restoring.memory.byteLength && !restoring.memory.buffer.byteLength)
+		throw new BootError("boot", "snapshot: its memory is empty (transferRestore gave it to an earlier restore)");
 	if (restoring) {
 		// A snapshot of an SMP machine boots the SMP kernel with its CPUs, unless told otherwise.
 		if (opts.cpus === undefined) opts = { ...opts, cpus: restoring.cpus ?? 1 };
@@ -1233,6 +1241,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		vm.attachGl(startGl(glPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVk(startVk(vkPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVa(startVa(vaPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu, cameraStore));
+		opts = { ...opts, restore: undefined }; // see the end
 		return vm;
 	}
 	const loadOpts = { signal, readFile: platform.readFile, onProgress: progress };
@@ -1254,19 +1263,16 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const devCtx = { module, log, onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} } };
 	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
-	const distro = opts.distro === undefined ? undefined : await openDistro(opts.distro, platform.devices, devCtx, platform.distroSpec);
 	const items = opts.disks ?? [];
-	let built: Awaited<ReturnType<typeof buildDisks>>;
-	try {
-		built = await buildDisks(items, platform.devices, devCtx);
-	} catch (e) {
-		if (distro?.owned) distro.disk.close();
-		throw e;
-	}
+	const { distro, ...built } = await openDisks(opts.distro, items, platform.devices, devCtx, platform.distroSpec);
 	const { skipped } = built;
 	const owned = built.disks.filter((d) => !items.includes(d));
 	if (distro?.owned) owned.push(distro.disk);
 	const disks = distro ? [distro.disk, ...built.disks] : built.disks;
+	if (disks.length > MAX_DEVS) {
+		await Promise.all(owned.map(closeDisk));
+		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
+	}
 	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init"))
 		+ (opts.aslr ? " kw.aslr=1" : "");
@@ -1426,5 +1432,8 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
 	instance.attachVa(startVa(vaPrep, vsock, log, glPrep?.gpu, cameraStore));
+	// The closures made here (progress, write, ...) live as long as the kernel and keep this scope, `opts`
+	// with it: the snapshot goes, so that a caller who drops it once this resolved does not hold it here.
+	opts = { ...opts, restore: undefined };
 	return instance;
 }

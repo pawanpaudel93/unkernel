@@ -438,11 +438,10 @@ test "a64 tier: stores into a frame whose code is gone stop taking the slow path
     const hb0 = if (jc.enabled) m.cpu.priv.jit.handbacks else 0;
     try Marks.stores(&m, dva + 0x804, 1);
     try t.expect(!m.cpu.isMarked(Marks.host(&m, f)));
-    // Compiled stores into F no longer hand back: the one above did, and
-    // each run may hand back once at its end.
+    // Compiled stores into F no longer hand back (only the one above did).
     try Marks.stores(&m, dva + 0x808, 1000);
     try Marks.stores(&m, dva + 0x40, 1000); // a chunk that held code
-    if (jc.enabled) try t.expect(m.cpu.priv.jit.handbacks - hb0 <= 4);
+    if (jc.enabled) try t.expect(m.cpu.priv.jit.handbacks - hb0 <= 1);
     // Code put in F again is marked and tracked again.
     m.unmap(dva);
     m.map(cva, f, R | W | X);

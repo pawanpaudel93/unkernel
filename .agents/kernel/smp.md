@@ -20,9 +20,34 @@ The host side: js.md, CPU threads.
   (setup_arch) makes them possible and present, capped by `nr_cpus=`, and
   takes kwemu's 9 MiB state for each from memblock (CPU 0's is static).
 - `__cpu_up()` calls `wasm_cpu_start(cpu, idle)`: the host starts a thread
-  with a new instance, which enters the export `kw_secondary_entry(idle)`
+  with a new instance, or lets the one it started with the first CPU run
+  (js.md, CPU threads), which enters the export `kw_secondary_entry(idle)`
   (entry.S), then `kw_secondary_start()` (smp.c). `__cpu_up()` waits up to
   30 s for it to come online.
+- **After boot.** By default `smp_init()` brings up CPU 0 only
+  (`kw_smp_init_cpus()` sets `setup_max_cpus` to 1 unless `maxcpus=` is
+  given), and the first time CPU 0 idles for 20 ms or more once init
+  runs (`SYSTEM_RUNNING`, `kw_smp_idle()` in `kw_idle()`), or idles at all
+  a second after its first idle then, a work item brings up the rest with
+  `cpu_device_up()`, which needs no `HOTPLUG_CPU`. Shorter idles are boot
+  waiting for the host: in a browser the disk's reads are asynchronous,
+  and with the first idle as the trigger the CPUs came up in the middle of
+  Alpine's boot. Each CPU's kwemu has its own decoded and compiled code,
+  so boot's short programs ran colder spread over several CPUs, even with
+  the threads started early (js.md, CPU threads): Alpine's prompt on 4
+  CPUs came about 0.43 s after the kernel's start with the bring-up in
+  `smp_init()`, 0.24 s after (one CPU: 0.24 s; Node, cold, median of 9,
+  2026-12-05). A
+  console shell right at the prompt may still see one CPU; `kwtty serve`
+  listens only once every present CPU is online and active (`nproc` counts
+  the affinity mask, and a CPU is online before it is active), so `exec()`
+  sees every CPU. kwparkd brings up what is left before a park cycle
+  (`kw_smp_bringup_sync()`): a CPU that came up after a snapshot would
+  find no state to resume. `kw.smp=boot` brings them up in `smp_init()`;
+  `kw.smp=NS` sets the idle in ns (0: the first). `kwtty serve` polls
+  every 25 ms, longer than that idle, and does not wait with `nosmp`,
+  `kw.smp=boot` or a `maxcpus=` other than NR_CPUS (the kernel brings up
+  what it will before init then).
 - **The data-segment flag.** With a shared memory every instance's start
   function initialises the passive data segments unless the word
   `__wasm_init_memory_flag` is 2. wasm-ld places it past `_end`, in memory
@@ -48,7 +73,11 @@ the arch side is in process.c). `thread.stack_cpu` is the CPU whose host
 holds the task's stack. `__ret_from_fork()` holds the task there with
 `migrate_disable()` from its first run, which the scheduler honours
 everywhere (`cpus_ptr` becomes that CPU once it switches out;
-`sched_getaffinity()` still shows the user's mask). A fork child starts
+`sched_getaffinity()` still shows the user's mask). Nothing may take
+`cpus_ptr` for a task's affinity: `cpuset_fork()` gives a child that stays
+in its parent's cpuset (not the root one) the parent's `cpus_mask` (its own
+patch, cgroup/cpuset; kwtest's `cpuset fork:`), where `cpus_ptr` would pin
+it to one CPU (`nproc` 1 under systemd). A fork child starts
 unheld (`copy_thread()` resets the copied hold), so new tasks spread at
 fork. A held task is let go (`sched_stay_release()`, kernel/sched/core.c:
 `migrate_enable()`, plus a move to an allowed CPU if its affinity excludes

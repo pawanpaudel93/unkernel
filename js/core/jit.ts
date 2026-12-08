@@ -46,7 +46,7 @@
 // with 512 MiB of RAM it waited for about 3 GB of further allocation, which
 // compiling never reaches, so freed modules were never collected. The host
 // therefore counts what the engine has collected (a FinalizationRegistry on
-// every module) and, while RETAINED_NUDGE or more freed modules are still
+// every module's instance) and, while RETAINED_NUDGE or more freed modules are still
 // uncollected, allocates a 64 MiB ArrayBuffer on every compile (not on a
 // free, which is outside that window) and detaches it at once (transfer(0);
 // it is never touched, so it costs about 10-30 us). JavaScriptCore counts
@@ -57,9 +57,24 @@
 // RAM a quiet page reached the refusal limit with 64 and 256 MiB nudges and
 // collected at once with 512 MiB. So while nudges see no collection for
 // NUDGE_PATIENCE_MS, each one is twice as large (up to NUDGE_MAX; an
-// allocation that fails halves it). If an engine still does not collect,
-// compiles are refused (-1, kwemu interprets those blocks) while
-// RETAINED_LIMIT freed modules are uncollected.
+// allocation that fails halves it).
+//
+// SpiderMonkey (Firefox) counts the allocation too, against a threshold of
+// 1.5 times the malloc memory it kept at its last collection, which
+// includes the kernel's wasm memory, and collects at its next tenured
+// allocation. transfer(0) makes one (the new, empty buffer) before it
+// detaches the old one, so that collection would see a detached nudge
+// alive and keep it, and the next threshold would be 1.5 times memory plus
+// nudge: with 2048 MiB of RAM a CPU's worker collected at a 1 GiB nudge,
+// then at 4 GiB, then never again (it would have needed 7 GiB). So there
+// the host does not detach its nudges: they add up to the threshold, are
+// garbage by the collection they lead to, which frees them and brings the
+// threshold back to 1.5 times the kernel's memory, and until then their
+// pages, never touched, take address space only. Elsewhere it does
+// (JavaScriptCore on a phone is short of address space; in Bun its buffers
+// are zero-filled, so an undetached one holds memory). If an engine still
+// does not collect, compiles are refused (-1, kwemu interprets those
+// blocks) while RETAINED_LIMIT freed modules are uncollected.
 
 /** JIT counters of one kernel (Kernel.jit.stats). */
 export interface JitStats {
@@ -289,12 +304,16 @@ const COST_MIN_COMPILES = 64;
 const RETAINED_NUDGE = 256;
 /** Uncollected freed modules at which compiles are refused until the engine catches up. */
 const RETAINED_LIMIT = 2048;
-/** Size of one prompt. Untouched and detached at once, so it costs address space only briefly. */
+/** Size of one prompt. Untouched and (except in SpiderMonkey) detached at once, so it costs address space only briefly. */
 const NUDGE_BYTES = 64 << 20;
 /** Largest prompt (the size doubles while prompts do not lead to a collection). */
 const NUDGE_MAX = 2 ** 32;
 /** Prompts without a collection for this long double the prompt size. */
 const NUDGE_PATIENCE_MS = 250;
+/** Whether prompts are detached at once: not in SpiderMonkey (Firefox), whose collection would keep them (header comment). */
+function detachNudges(): boolean {
+	return !/\bFirefox\//.test((globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent ?? "");
+}
 
 /** Table index API shared by table64 (BigInt indices) and 32-bit tables. */
 interface AnyTable {
@@ -318,6 +337,7 @@ export class JitHost {
 	#nudgeAt: number;
 	#limit: number;
 	#nudgeBytes = NUDGE_BYTES;
+	#detachNudges = detachNudges();
 	/** When, and at which `collected` count, the prompt size was last reconsidered. */
 	#nudgeCheckAt = 0;
 	#nudgeCheckCollected = 0;
@@ -449,14 +469,20 @@ export class JitHost {
 			// API takes no shared views; V8 accepts them, others need not).
 			const view = new Uint8Array(mem.buffer, p, n);
 			const module = new WebAssembly.Module(mem.buffer instanceof ArrayBuffer ? view : view.slice());
-			const f = new WebAssembly.Instance(module, { env: { memory: mem, table: table as unknown as WebAssembly.Table } }).exports.f;
+			const instance = new WebAssembly.Instance(module, { env: { memory: mem, table: table as unknown as WebAssembly.Table } });
+			const f = instance.exports.f;
 			if (typeof f !== "function") throw new Error("the module exports no function f");
 			// cpu = 0: f returns at once, after V8 has compiled it (flags bit 0).
 			if (flags & WARM) (f as (x: bigint, cpu: bigint, irqp: bigint, jl: bigint) => bigint)(0n, 0n, 0n, 0n);
 			const idx = this.#big ? BigInt(slot) : slot;
 			const prev = table.get(idx);
 			table.set(idx, f);
-			this.#fin?.register(module, 0);
+			// Track the instance, not the Module: the table's function keeps the
+			// instance alive until the slot is freed in every engine, while
+			// SpiderMonkey's instance does not keep its Module object alive, so
+			// a registered Module would be reported collected with its code
+			// still installed.
+			this.#fin?.register(instance, 0);
 			// A compile into an installed slot (after a second kw_cpu_init,
 			// which forgets slots) replaces it and keeps the original stub.
 			if (this.#saved.has(slot)) this.#freed();
@@ -543,8 +569,10 @@ export class JitHost {
 		try {
 			const ab = new ArrayBuffer(this.#nudgeBytes) as Detachable;
 			// Detaching frees the backing store now (no mapping waits for
-			// the collection); the engine has already counted it.
-			ab.transfer?.(0);
+			// the collection); the engine has already counted it. An
+			// undetached prompt is not kept, so it is garbage by the next
+			// allocation.
+			if (this.#detachNudges) ab.transfer?.(0);
 			this.stats.gcNudges++;
 		} catch {
 			// Out of address space (phones): try smaller next time.

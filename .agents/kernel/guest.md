@@ -195,7 +195,9 @@ with one floor: an image from before kwbox does not boot on a base with it
   `/run/kw-net.msg` instead of the console, it prints it and exits 1).
   `kwtty serve` starts after `net wait`, so programs the host starts find
   the network; a command typed at the console the moment the prompt shows
-  may not (`/usr/lib/kw/net wait` first).
+  may not (`/usr/lib/kw/net wait` first). It listens once every CPU is
+  online and active (an SMP kernel brings them up after boot;
+  kernel/smp.md), so they find every CPU too.
 - `/usr/lib/kw/shutdown`: with `/data` mounted, stop every process, then
   `/usr/lib/kw/data-stop` (data-disk.md); then sync. When
   `/run/kw-shutdown` names the action (Alpine's `poweroff`, `reboot` and
