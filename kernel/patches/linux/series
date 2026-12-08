@@ -5,6 +5,7 @@ mm-add-VMALLOC_FLAT-a-vmalloc-that-returns-direct-ma.patch
 fuse-limit-readdir-replies-to-one-page-with-flat-vma.patch
 mm-allow-percpu-km-on-SMP-with-a-flat-vmalloc.patch
 bpf-leave-arena-maps-out-with-a-flat-vmalloc.patch
+erofs-decompress-lz4-through-a-bounce-buffer-with-fl.patch
 mm-skip-folio_ref_add-of-zero-when-mapping-an-order-.patch
 mm-add-drop_caches-for-callers-in-the-kernel.patch
 bpf-add-BPF_CGDEV_ONLY-a-bpf-2-for-cgroup-device-fil.patch

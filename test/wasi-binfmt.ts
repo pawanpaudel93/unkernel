@@ -25,7 +25,7 @@
 // and on the host). Each program runs in a worker of its own:
 // it checks that the guest and its console go on while one computes, the
 // server's busy time (stats.busyMs: one thread computing, none waiting for
-// its stdin), that a kill ends the worker at once, and two programs at a
+// its stdin or making small requests while the guest computes), that a kill ends the worker at once, and two programs at a
 // time. It prints the time of a compute loop as wasm on the host (cold, then with the compiled
 // module cached) and as aarch64 in the guest, how fast a small program
 // starts with and without idle workers, a 16 MiB copy through kwwasi and
@@ -203,7 +203,7 @@ try {
 		console.log("FAIL the guest or its console stalled while a program computed");
 	}
 	// stats.busyMs (the page's CPU figure counts it: the guest's /proc/stat sees kwwasi asleep): a computing program
-	// is one thread running, one waiting for its stdin none, and nothing runs once they are gone.
+	// is one thread running, one waiting for its stdin or making small requests none, and nothing runs once they are gone.
 	const busyRate = async (ms: number) => {
 		const t = performance.now(), b = wasi.stats.busyMs; // this order, and the reverse after: a stall between the reads cannot inflate the rate
 		await sleep(ms);
@@ -221,6 +221,15 @@ try {
 	await sleep(200);
 	busyChecks.push(["waiting for its stdin", await busyRate(1000), (r) => r < 0.05]);
 	await until(quiet, 5000, "the stdin reader to end");
+	// One that only makes small requests while the guest keeps its CPU (inline, also the owner's thread) busy: its
+	// requests take long, and it waits through them (its worker counts its waits; this side sees each request late).
+	await sh("{ while :; do :; done; } >/dev/null 2>&1 & echo $! > /tmp/w/spin.pid");
+	const asked2 = wasi.stats.requests;
+	await sh("/root/work/calls.wasm write 100000000 >/dev/null 2>&1 & echo $! > /tmp/w/calls.pid");
+	await until(() => wasi.stats.running === 1 && wasi.stats.requests > asked2 + 5, 10000, "the program making requests");
+	busyChecks.push(["small requests while the guest computes", await busyRate(3000), (r) => r < 0.15]);
+	await sh("kill $(cat /tmp/w/calls.pid) $(cat /tmp/w/spin.pid)");
+	await until(quiet, 5000, "the requesting program to end");
 	for (const [what, r, ok] of busyChecks) {
 		if (ok(r)) console.log(`ok   busyMs, ${what}: ${r.toFixed(3)} of a thread`);
 		else {

@@ -47,8 +47,9 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 - One patch per piece, in this order: generic changes (Joel's two, stock
   LLVM, the mm changes (`VMALLOC_FLAT`, FUSE readdir replies of one page
   with it, percpu-km with it, BPF arena
-  maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
-  for callers in the kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
+  maps left out with it, erofs's lz4 through a bounce buffer with it,
+  the `folio_ref_add()` skip, `drop_caches()` for callers in the
+  kernel), `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
   device filters only), 9p `metatimeout`, the kthread park
   points, the cgroup freezer's trap left for a park cycle, the random
   vmfork reseed, the sched, cpuset fork, kthread,
@@ -186,7 +187,8 @@ a patch re-export.
   guest ISA (`_PAGE_PROT_NONE` = G, arch/riscv's swap format), in 4 levels
   with the P4D folded; kwemu walks them like hardware.
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
-  of scattered pages returns NULL (nothing in this config hits that).
+  of scattered pages returns NULL (FUSE readdir and erofs's lz4 avoid it
+  with VMALLOC_FLAT; nothing else in this config hits it).
   There is no `VMAP_STACK` and no stack guard; per-cpu memory is
   `percpu-km`. Kernel stacks are 16 KiB shadow stacks; overflow is not
   detected.

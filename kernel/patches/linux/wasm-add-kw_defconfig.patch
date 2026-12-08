@@ -268,8 +268,8 @@ new file mode 100644
 +CONFIG_TMPFS_POSIX_ACL=y
 +# erofs: a distro's read-only root image on kwblk, compressed with zstd
 +# (or microLZMA); xattrs with ACLs and security.* (file capabilities). lz4,
-+# which EROFS_FS_ZIP always brings, fails here: it maps scattered pages with
-+# vmap/vm_map_ram, which VMALLOC_FLAT cannot (ENOMEM).
++# which EROFS_FS_ZIP always brings, decompresses through a bounce buffer
++# here, as VMALLOC_FLAT cannot map scattered pages.
 +CONFIG_MISC_FILESYSTEMS=y
 +CONFIG_EROFS_FS=y
 +CONFIG_EROFS_FS_XATTR=y

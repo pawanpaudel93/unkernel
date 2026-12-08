@@ -13,8 +13,8 @@ checks; `kwtest smp` (as `rdinit=/usr/bin/kwtest -- smp`) runs only
 `cpus:`, `uaccess:`, `kwfb:`, `smp:`, `cpuset fork:`, `lse smp:`, `excl smp:`, `move:` and `jit:`.
 `cpus:` (more than one CPU present, no `nosmp` or `maxcpus=`) sleeps until
 every present CPU is in the affinity mask: the kernel brings the other CPUs
-up only once CPU 0 idles (smp.md), so as rdinit kwtest would otherwise run
-every SMP check on one CPU.
+up only once CPU 0 idles or a second after init starts (smp.md), so as
+rdinit kwtest would otherwise run its first SMP checks on one CPU.
 
 Built by `guest/base/build.sh` with `zig cc -target aarch64-linux-musl -mcpu=generic
 -static -O2 -s`. It needs kwemu's scalar FP and AdvSIMD arithmetic (Zig's

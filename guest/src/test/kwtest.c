@@ -3812,7 +3812,9 @@ static int psi_fires(int psi)
 static void park_checks(void)
 {
 	struct park_info p = { 0 }, first;
+	siginfo_t si = { 0 };
 	int fds[PK_N][2], st[PK_N], bad_cycles = 0, ok_children = 0, i, n = 0, psi, fired = 0;
+	unsigned int users = PK_N + 1;	/* the children and this process */
 	unsigned long long us_sum = 0, us_max = 0;
 	volatile int *shared;
 	pid_t pid[PK_N];
@@ -3854,6 +3856,13 @@ static void park_checks(void)
 			us_max = p.us;
 	}
 
+	/*
+	 * The nanosleep child's 0.6 s spans many cycles, but on a loaded host
+	 * the 20 cycles can take longer: then it exited before the last one,
+	 * which did not count it.
+	 */
+	if (!waitid(P_PID, pid[PK_SLEEP], &si, WEXITED | WNOHANG | WNOWAIT) && si.si_pid)
+		users--;
 	shared[0] = 1;
 	syscall(SYS_futex, &shared[0], FUTEX_WAKE, 1, NULL, NULL, 0);
 	for (i = 0; i < PK_N; i++)
@@ -3869,11 +3878,11 @@ static void park_checks(void)
 	}
 	if (psi >= 0)
 		fired = psi_fires(psi);
-	CHECK(!bad_cycles && ok_children == PK_N && p.users >= PK_N + 1 && p.kthreads > 0 && fired,
-	      "park: %d/20 cycles (%u user tasks, %u kernel threads, %llu us mean, %llu us max); "
+	CHECK(!bad_cycles && ok_children == PK_N && p.users >= users && p.kthreads > 0 && fired,
+	      "park: %d/20 cycles (%u user tasks (want %u), %u kernel threads, %llu us mean, %llu us max); "
 	      "read, poll, nanosleep, futex restarted, epoll_wait EINTR %d times, hot() in user mode: %d/%d children ok; "
 	      "PSI trigger %s",
-	      n, p.users, p.kthreads, n ? us_sum / n : 0, us_max, shared[1], ok_children, PK_N,
+	      n, p.users, users, p.kthreads, n ? us_sum / n : 0, us_max, shared[1], ok_children, PK_N,
 	      psi < 0 ? "REFUSED" : fired ? "held, fired after the cycles" : "held, DID NOT FIRE after the cycles");
 	if (psi >= 0)
 		close(psi);
@@ -5418,9 +5427,9 @@ static long cpu_list_count(const char *path)
 
 /*
  * The kernel brings the other CPUs up after boot, the first time CPU 0
- * idles for 20 ms (arch/wasm/kernel/smp.c), and kwtest as rdinit keeps it
- * busy: without this wait every SMP check below would see one CPU and be
- * skipped. Sleep (CPU 0 idle) until the tasks' CPUs (the affinity mask,
+ * idles for 20 ms or a second after init starts (arch/wasm/kernel/smp.c),
+ * and kwtest as rdinit keeps it busy: without this wait the first SMP
+ * checks below would see one CPU and be skipped. Sleep (CPU 0 idle) until the tasks' CPUs (the affinity mask,
  * which sysconf() counts) are all the present ones. Not with nosmp or
  * maxcpus=, which can keep CPUs offline (kwtty's wait_cpus() has the same
  * rule, and also knows that maxcpus=NR_CPUS means no limit).

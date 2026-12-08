@@ -205,7 +205,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/ptrace.h           |   72 ++
  arch/wasm/include/asm/random.h           |    8 +
  arch/wasm/include/asm/seccomp.h          |   17 +
- arch/wasm/include/asm/smp.h              |   67 ++
+ arch/wasm/include/asm/smp.h              |   71 ++
  arch/wasm/include/asm/spinlock.h         |   97 ++
  arch/wasm/include/asm/stacktrace.h       |   16 +
  arch/wasm/include/asm/string.h           |   30 +
@@ -253,11 +253,11 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/reboot.c                |   46 +
  arch/wasm/kernel/setup.c                 |   70 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
- arch/wasm/kernel/smp.c                   |  291 +++++
+ arch/wasm/kernel/smp.c                   |  314 ++++++
  arch/wasm/kernel/sync.c                  |   35 +
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
- arch/wasm/kernel/time.c                  |  124 +++
+ arch/wasm/kernel/time.c                  |  126 +++
  arch/wasm/kernel/traps.c                 |  246 +++++
  arch/wasm/kernel/vmlinux.lds.S           |  110 ++
  arch/wasm/kernel/wait.c                  |  268 +++++
@@ -274,7 +274,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 +++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10793 insertions(+)
+ 106 files changed, 10822 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -2931,7 +2931,7 @@ diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/smp.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,71 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_SMP_H
@@ -2976,6 +2976,7 @@ new file mode 100644
 +void __init kw_smp_init_cpus(void);
 +/* The other CPUs come up after boot (smp.c): from CPU 0's idle, or now. */
 +bool kw_smp_idle(long long timeout);
++void kw_smp_tick(void);
 +void kw_smp_bringup_sync(void);
 +/* kw_secondary_entry (entry.S): a secondary CPU's idle task starts here. */
 +asmlinkage void __noreturn kw_secondary_start(void);
@@ -2992,6 +2993,9 @@ new file mode 100644
 +static inline bool kw_smp_idle(long long timeout)
 +{
 +	return false;
++}
++static inline void kw_smp_tick(void)
++{
 +}
 +static inline void kw_smp_bringup_sync(void)
 +{
@@ -8971,7 +8975,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/smp.c
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,314 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: one instance of the kernel module per CPU, each in its own host
@@ -9016,17 +9020,20 @@ new file mode 100644
 + * programs run colder spread over several CPUs than on one. smp_init()
 + * then brings up only this one (setup_max_cpus), and the first time CPU 0
 + * idles for at least kw_smp_idle_ns once init runs (SYSTEM_RUNNING), or
-+ * idles at all KW_SMP_LATE_NS after its first idle then, a work item
-+ * brings up the rest (kw_smp_bringup_fn()); kwparkd does it first if a
-+ * park comes earlier (kw_smp_bringup_sync()). A short idle is boot waiting
-+ * for the host (a disk read in a browser), not boot done. kw.smp=boot
-+ * brings them up in smp_init(); kw.smp=NS sets the idle (default 20 ms).
++ * idles at all KW_SMP_LATE_NS after its first idle then, or takes its
++ * timer interrupt KW_SMP_LATE_NS after its first one then (kw_smp_tick():
++ * work started right at the prompt may keep it from ever idling again), a
++ * work item brings up the rest (kw_smp_bringup_fn()); kwparkd does it
++ * first if a park comes earlier (kw_smp_bringup_sync()). A short idle is
++ * boot waiting for the host (a disk read in a browser), not boot done.
++ * kw.smp=boot brings them up in smp_init(); kw.smp=NS sets the idle
++ * (default 20 ms).
 + */
 +#define KW_SMP_LATE_NS	NSEC_PER_SEC
 +static bool kw_smp_defer = true;
 +static bool kw_smp_pending, kw_smp_queued;
 +static long long kw_smp_idle_ns = 20 * NSEC_PER_MSEC;
-+static u64 kw_smp_first_idle;
++static u64 kw_smp_first_idle, kw_smp_first_tick;
 +
 +static int __init kw_smp_param(char *p)
 +{
@@ -9078,6 +9085,26 @@ new file mode 100644
 +	kw_smp_queued = true;
 +	schedule_work(&kw_smp_work);
 +	return true;
++}
++
++/*
++ * The timer interrupt. The idle path alone missed a CPU 0 kept busy from
++ * before its first long enough idle: the other CPUs then never came up.
++ */
++void kw_smp_tick(void)
++{
++	u64 now;
++
++	if (likely(!READ_ONCE(kw_smp_pending)) || smp_processor_id() ||
++	    kw_smp_queued || system_state != SYSTEM_RUNNING)
++		return;
++	now = ktime_get_mono_fast_ns();
++	if (!kw_smp_first_tick)
++		kw_smp_first_tick = now;
++	if (now - kw_smp_first_tick < KW_SMP_LATE_NS)
++		return;
++	kw_smp_queued = true;
++	schedule_work(&kw_smp_work);
 +}
 +
 +/* Every CPU up before this returns (process context). */
@@ -9368,7 +9395,7 @@ diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/time.c
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,126 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/clocksource.h>
@@ -9378,6 +9405,7 @@ new file mode 100644
 +#include <linux/sched_clock.h>
 +
 +#include <asm/irq.h>
++#include <asm/smp.h>
 +#include <asm/time.h>
 +#include <asm/wasm.h>
 +
@@ -9433,6 +9461,7 @@ new file mode 100644
 +	struct clock_event_device *ce = dev_id;
 +
 +	ce->event_handler(ce);
++	kw_smp_tick();
 +	return IRQ_HANDLED;
 +}
 +

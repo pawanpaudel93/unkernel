@@ -281,7 +281,8 @@ upstream when the mirror fails; elsewhere from the upstreams only.
   opencode in `~/.opencode/bin` (symlinked). `KW_FX_VERSION`,
   `KW_CLAUDE_VERSION` (also `stable`) and `KW_OPENCODE_VERSION` pin one.
   The musl builds on a musl distro (`/lib/ld-musl-*`), else the glibc
-  ones. No published checksum is checked (each would come from the same
+  ones; opencode's musl build links `libstdc++.so.6` (2.4.5, 2026-12-08),
+  which the shim installs with apk first, as for bun. No published checksum is checked (each would come from the same
   host as the file, over the same verified TLS); gzip's CRC or zstd's
   frame checksum covers the stream, and the result must be an ELF
   program. claude comes as its `.zst` and needs zstd. The download

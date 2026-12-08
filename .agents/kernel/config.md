@@ -69,12 +69,13 @@
   with POSIX ACLs and `security.*`, file-backed mounts; MISC_FILESYSTEMS
   is on for it, nothing else in that menu. +189 KB raw, +70 KB gzip (zstd
   alone +102 KB, +35 KB), no RAM, no new imports (2026-11-19). lz4, which
-  EROFS_FS_ZIP always brings, does not work: erofs maps scattered pages
-  with `vm_map_ram`/`vmap`, which VMALLOC_FLAT cannot, so lz4 files read
-  as ENOMEM and an lz4 image with big pclusters (`mkfs.erofs -C`) does
-  not mount. microLZMA (EROFS_FS_ZIP_LZMA, which brings XZ_DEC) is on:
-  `mkfs.erofs -zlzma` images mount and read, with 4 KiB and 64 KiB
-  clusters.
+  EROFS_FS_ZIP always brings, maps scattered pages with
+  `vm_map_ram`/`vmap`, which VMALLOC_FLAT cannot: with it, erofs
+  decompresses lz4 into a contiguous bounce buffer and copies the output
+  to its pages (a generic patch), so `mkfs.erofs -zlz4` and `-zlz4hc`
+  images, also with big pclusters (`-C`), mount and read. microLZMA
+  (EROFS_FS_ZIP_LZMA, which brings XZ_DEC) is on: `mkfs.erofs -zlzma`
+  images mount and read, with 4 KiB and 64 KiB clusters.
 - SQUASHFS for AppImage, snap and live images: xattrs and every
   compressor the kernel has (zlib, lz4, lzo, xz, zstd; xz and zstd reuse
   the decompressors erofs brings). Images from `mksquashfs -comp` with

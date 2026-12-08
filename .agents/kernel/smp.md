@@ -28,9 +28,12 @@ The host side: js.md, CPU threads.
   (`kw_smp_init_cpus()` sets `setup_max_cpus` to 1 unless `maxcpus=` is
   given), and the first time CPU 0 idles for 20 ms or more once init
   runs (`SYSTEM_RUNNING`, `kw_smp_idle()` in `kw_idle()`), or idles at all
-  a second after its first idle then, a work item brings up the rest with
-  `cpu_device_up()`, which needs no `HOTPLUG_CPU`. Shorter idles are boot
-  waiting for the host: in a browser the disk's reads are asynchronous,
+  a second after its first idle then, or takes its timer interrupt a
+  second after its first one then (`kw_smp_tick()`: work started right at
+  the prompt may keep CPU 0 from ever idling again, and with the idle as
+  the only trigger the CPUs then stayed down), a work item brings up the
+  rest with `cpu_device_up()`, which needs no `HOTPLUG_CPU`. Shorter idles
+  are boot waiting for the host: in a browser the disk's reads are asynchronous,
   and with the first idle as the trigger the CPUs came up in the middle of
   Alpine's boot. Each CPU's kwemu has its own decoded and compiled code,
   so boot's short programs ran colder spread over several CPUs, even with
